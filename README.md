@@ -1,0 +1,596 @@
+# GEMM Optimization Ladder — Triton & CUDA
+
+Two implementations of the matmul optimization progression from
+[*Learn CUTLASS the Hard Way*](https://www.kapilsharma.dev/posts/learn-cutlass-the-hard-way/)
+(and Simon Boehm's SGEMM series): one in **Triton** (`gemm_opt_triton.py`, where
+optimizations become compiler knobs) and one in **raw CUDA** (`gemm_cuda.cu`,
+where every optimization is hand-written). Both walk the same technique-by-technique
+ladder, with each stage independently runnable and benchmarked so you can
+reproduce each jump yourself.
+
+- **[Triton ladder](#triton-ladder)** — `gemm_opt_triton.py`
+- **[CUDA ladder](#cuda-ladder)** — `gemm_cuda.cu`
+- **[One driver for both](#one-driver-for-both-ladders-run_ladderssh)** — `run_ladders.sh`
+
+Requires a CUDA GPU with `torch` + `triton` (Triton ladder) and `nvcc` + cuBLAS
+(CUDA ladder).
+
+---
+
+## One driver for both ladders: `run_ladders.sh`
+
+`run_ladders.sh` is the single entry point for **both** ladders. It benchmarks
+the selected ladder(s) across one or more matrix sizes, regenerates **every
+chart** in `charts/`, and can capture a **Nsight Compute `.ncu-rep` per stage**.
+It handles the build, the multi-size sweep, the single-size metrics, and all the
+plot scripts for you.
+
+```bash
+./run_ladders.sh                       # both ladders, sizes 512..4096, all charts
+./run_ladders.sh --lang cuda           # only the CUDA ladder
+./run_ladders.sh --lang triton         # only the Triton ladder
+./run_ladders.sh --sizes 1024,4096     # sweep just these sizes
+./run_ladders.sh --stages 7,9,11       # only these stages (partial charts)
+./run_ladders.sh --ncu --lang cuda     # + one .ncu-rep per CUDA stage
+sudo ./run_ladders.sh --ncu --stages 11 --ncu-size 2048   # profile just stage 11
+```
+
+### Arguments (`run_ladders.sh`)
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `--lang {cuda\|triton\|both}` | `both` | Which ladder(s) to run. |
+| `--sizes LIST` | `512,1024,2048,4096` | Comma-separated square sizes to sweep. |
+| `--stages LIST` | `all` | Comma-separated stage ids (or `all`). Applies to benchmarking **and** ncu. A subset produces **partial charts** (only the chosen stages appear). |
+| `--summary-size N` | largest of `--sizes` | Size for the single-size metric CSVs and most charts. |
+| `--iters N` | harness default | Timed iterations per stage (CUDA). |
+| `--no-plots` | — | Skip chart generation (benchmark only). |
+| `--ncu` | off | Capture a `.ncu-rep` for every selected stage of every selected ladder. |
+| `--ncu-set NAME` | `full` | ncu section set: `basic`, `full`, `detailed`, `roofline`, … |
+| `--ncu-size N` | `--summary-size` | Matrix size used for ncu profiling (use a smaller one for speed). |
+| `--ncu-dir DIR` | `results/ncu` | Output directory for `.ncu-rep` files. |
+| `--arch ARCH` | `sm_121` | `nvcc -arch` for the CUDA build (`sm_89` RTX 4060, `sm_90` H100, …). |
+
+**Nsight Compute reports.** `--ncu` writes one `results/ncu/<lang>_stageNN.ncu-rep`
+per selected stage — open them with `ncu-ui results/ncu/cuda_stage11.ncu-rep`.
+For the CUDA ladder, the harness is invoked in `--profile` mode (one clean
+launch, reference GEMM and correctness checks skipped) so the profiled stage
+kernel is the only launch ncu captures. For Triton, the single profiled launch
+is wrapped in an NVTX range (`gemm_profile`) and isolated with
+`--nvtx-include "gemm_profile/"`, keeping ncu off the compile/autotune launches.
+Profiling needs GPU performance-counter access, so run under **`sudo`** (the
+driver falls back to `/usr/local/cuda/bin/ncu`), or [enable non-admin
+profiling](https://developer.nvidia.com/nvidia-development-tools-solutions-err-nvgpuctrperm).
+
+---
+
+# Triton ladder
+
+`gemm_opt_triton.py` reimplements the article's progression in **Triton**, with
+every stage independently runnable and benchmarked so you can reproduce each jump.
+
+```bash
+python gemm_opt_triton.py --list          # show the stages
+python gemm_opt_triton.py --stage 7       # run one stage, print its metrics
+python gemm_opt_triton.py --all           # run all stages, print the metrics table
+python gemm_opt_triton.py --all --csv metrics.csv    # also dump metrics to CSV
+python gemm_opt_triton.py --stage 9 --size 8192      # run stage 9 at 8192^3
+sudo $(which python) gemm_opt_triton.py --all --ncu  # Nsight Compute HW counters
+```
+
+## Command-line arguments
+
+| Argument | Type | Default | Description |
+|---|---|---|---|
+| `--list` | flag | — | Print the 12 stages and their article-step mapping, then exit. Does not touch the GPU. |
+| `--stage N` | int | — | Run a single stage `N` (1–12) and print its metrics row. Lets you reproduce/measure one optimization in isolation. |
+| `--stages LIST` | str | — | Run a **subset** of stages (comma-separated ids, e.g. `3,5,9`). Works with the normal run, `--sweep`, and `--ncu`. |
+| `--all` | flag | — | Run every stage in order and print the full metrics table (adds the `xNaive` and `%cuBLAS` ratio columns, which need the stage-1 and cuBLAS references). |
+| `--size N` | int | `4096` | Square problem size `M = N = K = N`. Applies to all tiled stages; the two scalar naive stages are **capped at 1024** regardless (see below). Try `2048`, `8192`, etc. |
+| `--sweep` | flag | — | Benchmark **every stage across several sizes** (`--sizes`) and write the results to a JSON store for plotting. This is the input to `plotting/plot_gemm.py`. |
+| `--sizes LIST` | str | `512,1024,2048,4096` | Comma-separated matrix sizes for `--sweep`. Naive stages are still capped at 1024 and de-duplicated. |
+| `--csv PATH` | str | — | Also write the collected metrics (one row per stage run) to a CSV file at `PATH`. Works with `--stage`/`--all`. |
+| `--out PATH` | str | see note | Write results to a **JSON results store** (reusable by `plotting/plot_gemm.py`). Defaults to `results/sweep.json` for `--sweep` and `results/ncu.json` for `--ncu`; for `--stage`/`--all` it is written only if given. |
+| `--ncu` | flag | — | Profile the selected stage(s) with **Nsight Compute** instead of the normal benchmark, reporting measured hardware counters (memory-pipeline %, **L2 bandwidth**, L2 hit rate, tensor-core utilization, occupancy). Combine with `--stage N` or `--all`. Requires the `ncu` binary and GPU performance-counter permission (see below). |
+
+Exactly one of `--list`, `--stage`, `--stages`, `--all`, or `--sweep` is used per invocation; with none of them the help text is printed. `--size`, `--sizes`, `--csv`, `--out`, and `--ncu` are modifiers.
+
+> There is also a hidden `--_profile_kernel N` flag. **You never call it directly** — it's the entry point ncu uses when `--ncu` re-launches this script as a child process to profile a single kernel.
+
+## The important caveat: Triton is not CUDA
+
+The article writes raw CUDA, so it manually implements every optimization.
+**Triton is a tile-level language, and its compiler does many of those
+optimizations for you.** When you write a tiled `tl.dot` kernel, Triton
+*already* emits coalesced global loads, stages tiles through shared memory,
+caches operands in registers, and vectorizes to 128-bit loads — you don't
+write any of that yourself.
+
+So this is **not** a line-by-line port. Instead each article step is mapped
+onto the thing that actually controls it in Triton. Some steps are genuine
+knobs you turn; others are "this is automatic, here's the knob that exposes the
+underlying effect." The table below is explicit about which is which.
+
+| # | Article step | Triton stage | Manual in CUDA / automatic in Triton? |
+|---|---|---|---|
+| 1 | Naive | `naive-uncoalesced` — lane vector spans **rows** (strided loads) | Manual (we hand-write the access pattern) |
+| 2 | Global Memory Coalescing | `coalesced` — lane vector spans **columns** (contiguous loads) | **Manual here** (per-lane access pattern), automatic in tiled kernels |
+| 3 | Shared Memory Caching | `shared-mem-tiling` — `tl.dot`, 32×32×32 tile | **Automatic** — using a tile + `tl.dot` stages through SMEM |
+| 4 | 1D + 2D Block Tiling | `2d-block-tiling` — 64×64×32 tile | **Knob** — block size (register reuse is automatic) |
+| 5 | Vectorized Memory Access | `vectorized` — 128×128×32 tile | **Automatic** — Triton emits 128-bit loads; block size is the knob |
+| 6 | Warp Tiling | `warp-tiling` — 128×128×32, `num_warps=8` | **Knob** — `num_warps` (warp subtiling is automatic) |
+| 7 | 16-bit GEMM + WMMA/Tensorcores | `fp16-tensorcore` — fp16 in / fp32 acc | **Automatic** — `tl.dot` on fp16 emits HMMA tensor-core ops |
+| 8 | Double Buffering | `double-buffering` — `num_stages=4` | **Knob** — `num_stages` drives the software pipeliner |
+| 9 | Swizzling | `swizzling-l2` — grouped order, `GROUP_M=8` | **Manual here** — program reordering for L2 reuse |
+| 10 | CUTLASS | `autotuned` — `@triton.autotune` over the config space | **Knob** — let the tool pick block/warps/stages |
+| 11 | Persistent kernels | `persistent` — autotuned schedule + `NUM_SMS` programs, grid-stride over tiles | **Manual here** — grid-stride tile loop on top of the stage-10 autotuned schedule |
+| 12 | (baseline) | `cublas-torch` — `torch.matmul` | The vendor library to beat |
+
+### Why the fp32 stages force `input_precision="ieee"`
+
+Stages 3–6 are fp32 and deliberately pass `input_precision="ieee"` to `tl.dot`,
+which forces plain FMA math and **disables TF32 tensor cores**. This keeps the
+story honest: the fp32 stages run on the CUDA cores (like the article's
+pre-tensor-core kernels), so the big jump at stage 7 — switching to fp16 and
+letting `tl.dot` fire the HMMA tensor cores — is a real, visible transition
+rather than being hidden by TF32 already being on.
+
+## Stage-by-stage detail
+
+**1 · naive-uncoalesced** — Each program owns a `BLOCK`-wide vector of lanes and
+runs a scalar `for k` loop. Here the lanes span consecutive **rows** of one
+column, so `A[offs_m, k]` and the `C` store stride by a full row across lanes —
+one memory transaction per lane (uncoalesced). This is the slow baseline.
+
+**2 · coalesced** — Identical kernel, but the lane vector spans consecutive
+**columns** of one row, so `B[k, offs_n]` and the `C` store are contiguous
+across lanes and the hardware fuses them into one transaction. Same arithmetic,
+same output — only the access pattern changes, and it's worth ~8× on GB10.
+
+> **Why a lane vector and not one-element-per-program?** Coalescing is an
+> *intra-warp* effect: it depends on whether the lanes of a warp address
+> contiguous or strided memory. A scalar one-element-per-program kernel has no
+> per-lane address vector, so permuting the program→element map does *nothing*
+> (both variants measure identically). Giving each program a vector of lanes is
+> what lets the coalesced-vs-strided distinction actually appear in Triton. From
+> stage 3 on, the tiled `tl.dot` kernel gets coalescing from the compiler for free.
+
+**3 · shared-mem-tiling** — Switch to a real tiled kernel: load `BLOCK_M×BLOCK_K`
+and `BLOCK_K×BLOCK_N` tiles and multiply with `tl.dot`. Merely by tiling +
+`tl.dot`, Triton stages operands through shared memory. Small 32×32×32 tile.
+
+**4 · 2d-block-tiling** — Grow the tile to 64×64×32. Each program now produces a
+64×64 output block; Triton keeps the accumulator in registers (the article's 2D
+register tiling), giving more arithmetic per byte loaded.
+
+**5 · vectorized** — Grow to 128×128×32. Triton automatically issues 128-bit
+(`ld.global.v4`) vectorized loads for contiguous tiles — the article's `float4`
+step — so here the knob is simply a larger, well-shaped tile.
+
+**6 · warp-tiling** — Same 128×128×32 tile, but `num_warps=8`. This changes how
+Triton partitions the tile across warps (the article's warp-subtile hierarchy),
+which is exposed in Triton as `num_warps`.
+
+**7 · fp16-tensorcore** — Inputs become fp16 with fp32 accumulation. `tl.dot`
+now lowers to tensor-core `HMMA` instructions automatically. This fuses the
+article's "16-bit GEMM" and "WMMA/Tensorcores" steps and is the largest jump.
+
+**8 · double-buffering** — `num_stages=4` turns on Triton's software pipeliner,
+which multi-buffers the K-loop loads so the next tile is fetched (via `cp.async`)
+while the current one feeds the tensor cores — the article's double buffering.
+
+**9 · swizzling-l2** — Reorder program IDs into `GROUP_M`-tall super-blocks
+(`GROUP_M=8`) so concurrently-running tiles share rows of A / columns of B and
+hit in L2. This is the "Swizzling" section and is done by hand in the kernel.
+
+**10 · autotuned** — `@triton.autotune` searches block sizes, `num_warps`, and
+`num_stages` and picks the best schedule per shape — the role CUTLASS's
+collective builders play (automatically composing the whole memory pipeline).
+
+**11 · persistent** — Launch exactly `NUM_SMS` programs (one resident per SM)
+and have each walk many output tiles via a grid-stride loop, instead of one
+program per tile. **Cumulative**: this is stage 10 (the autotuned schedule) *plus*
+persistence — the persistent kernel is wrapped in the **same `@triton.autotune`**
+config space, so it keeps the full tuned tile/warps/stages/swizzle schedule and
+just adds the grid-stride loop. Amortizes launch/scheduling overhead. For a big
+GEMM (which already has plenty of tiles to fill the SMs) it lands just under the
+autotuned stage; persistence pays off more for many small GEMMs or fused
+schedules.
+
+**12 · cublas-torch** — `torch.matmul` in fp16, i.e. cuBLAS, as the reference
+target.
+
+## Metrics collected
+
+Each stage reports the following. The point of the extra metrics beyond TFLOPS
+is to explain *why* a stage is faster or slower — memory footprint, on-chip
+resource usage, and register pressure are the levers behind the throughput.
+
+| Column | Meaning | How it's measured | Why it matters |
+|---|---|---|---|
+| `ms` | Kernel latency (milliseconds) | `triton.testing.do_bench` (time-bounded, steady-state, flushes L2 between reps) | Raw wall-clock cost. |
+| `TFLOPS` | Throughput | `2·M·N·K / time` | The headline performance number. |
+| `bandwidth_gbs` (CSV/JSON) | Effective memory bandwidth (GB/s) | minimum operand traffic `(M·K+K·N+M·N)·bytes / time` | Useful DRAM traffic per second; high when memory-bound, low once compute-bound. Plotted by `plotting/plot_gemm.py`. |
+| `xNaive` | Speedup vs stage 1 | `tflops / tflops[stage 1]` | Cumulative improvement (only in `--all`). |
+| `%cuBLAS` | Efficiency vs vendor | `tflops / tflops[cuBLAS stage 12]` | How close to cuBLAS you are (only in `--all`). >100% means you beat it. |
+| `peakMB` | Peak GPU memory (MB) | `torch.cuda.max_memory_allocated()` around the run | Global-memory footprint. See caveat below. |
+| `smemKB` | **Shared memory per block (KB)** | Triton `CompiledKernel.metadata.shared` | Grows with tile size and again with double buffering; a key occupancy limiter. `--` for non-Triton cuBLAS. |
+| `regs` | **Registers per thread** | Triton `CompiledKernel.n_regs` | Rises with tile size; high values cut occupancy. `--` for cuBLAS. |
+| `spill` | **Register spills** | Triton `CompiledKernel.n_spills` | Non-zero means the tile no longer fits in registers and spills to local memory — a performance cliff. |
+| `rel_err` | Max relative error | vs an fp32 `torch.matmul` reference | Correctness. ~1e-6 for fp32, ~1e-3 for fp16 (fp16 has ~3 decimal digits). |
+
+The CSV adds an `io_mb` column: the **pure operand footprint** `(M·K + K·N + M·N)·bytes`,
+which is the clean per-stage memory number without benchmarking overhead.
+
+### Measurement caveats
+
+- **`peakMB` includes `do_bench`'s L2-flush buffer** (a large scratch tensor,
+  roughly constant across stages) plus the A/B/C operands. So it's dominated by
+  that fixed buffer; the *stage-varying* signal in it is the fp32→fp16 drop
+  (operands halve). For the clean operand-only footprint, use `io_mb` in the CSV.
+- **Registers/shared memory come straight from the compiled kernel**, so they
+  are exact, not estimated. These are the most stage-discriminating metrics.
+- The two **naive stages are far slower (~100–1000×)**, so they are capped at
+  `N=1024` even when `--size` is larger (`NAIVE_MAX_SIZE`). TFLOPS is a rate, so
+  the number stays representative. Everything from stage 3 runs at full `--size`.
+- **Absolute TFLOPS depend on your GPU.** The article's numbers are from one
+  specific card; the *shape of the curve* is the point, not the absolute values.
+
+## Hardware profiling with Nsight Compute (`--ncu`)
+
+The metrics above are either compile-time figures (registers, shared memory) or
+coarse runtime counters (time, allocated memory). They do **not** tell you the
+*measured* hardware behaviour — the achieved DRAM bandwidth, the L2 hit rate, or
+whether the tensor cores are actually busy. Those come from hardware performance
+counters, which is what [Nsight Compute](https://developer.nvidia.com/nsight-compute)
+(`ncu`) reads.
+
+```bash
+python gemm_opt_triton.py --stage 9 --ncu           # profile one stage
+python gemm_opt_triton.py --all --ncu --size 4096   # profile every stage
+```
+
+### How it works
+
+`ncu` profiles by launching the target program itself, so `--ncu` makes this
+script re-launch **itself** as a child process under `ncu` (via the hidden
+`--_profile_kernel N` flag). The child compiles/autotunes the kernel, then does
+**exactly one** kernel launch wrapped in an NVTX range named `gemm_profile`.
+`ncu` is told `--nvtx-include "gemm_profile/"`, so it profiles only that single
+launch and ignores all the compilation, autotuning, and reference-check kernels.
+This isolates one clean instance of the exact kernel each stage uses.
+
+### Metrics reported
+
+| Column | ncu counter | Meaning |
+|---|---|---|
+| `dur(us)` | `gpu__time_duration.sum` | Kernel duration (microseconds; source is ns, converted). |
+| `Mem%` | `gpu__compute_memory_throughput.avg.pct_of_peak_sustained_elapsed` | Memory-pipeline throughput as % of peak. High → memory-bound. |
+| `L2BW(GB/s)` | derived: `lts__t_bytes.sum / duration` | **Measured** memory bandwidth. On GB10 (unified memory, no `dram__` counters) L2 traffic is the best measured proxy. |
+| `SM%` | `sm__throughput.avg.pct_of_peak_sustained_elapsed` | Overall SM (compute) utilization as % of peak. High → compute-bound. |
+| `TC%` | `sm__pipe_tensor_subpipe_hmma_cycles_active...` | Tensor-core (HMMA) pipe active as % of peak. ~0 for the fp32 stages, jumps at stage 7. |
+| `L2hit%` | `lts__t_sector_hit_rate.pct` | L2 cache hit rate. This is what stage 9 (swizzling) is designed to raise. |
+| `L2_GB` | `lts__t_bytes.sum` | Actual bytes moved through L2 (GB). Shows how much traffic caching saved. |
+| `occ%` | `sm__warps_active.avg.pct_of_peak_sustained_active` | Achieved occupancy. Falls when registers/shared memory per block get large. |
+
+These are exactly the counters that *explain the roofline*: `Mem%` vs `SM%`
+tells you whether a stage is memory- or compute-bound, `TC%` confirms the
+tensor cores light up at stage 7, and `L2hit%` should visibly rise at stage 9.
+
+> **Arch note:** GB10 is an integrated Grace-Blackwell chip with **unified
+> LPDDR5X memory and no discrete `dram__` counters**, so this script uses
+> `gpu__compute_memory_throughput` and L2 (`lts__`) traffic instead, and the
+> Blackwell tensor counter is `sm__pipe_tensor_subpipe_hmma_cycles_active`
+> (renamed from `..._op_...`). On a discrete GPU you can swap `dram__throughput`
+> / `dram__bytes` back into `NCU_METRICS` for true DRAM figures.
+
+`--ncu` also writes a JSON results store (default `results/ncu.json`) so the
+counters can be re-plotted later.
+
+### Permission requirement (important)
+
+Reading GPU performance counters requires elevated permission. Without it, `ncu`
+(and even `ncu --query-metrics`) fails with:
+
+```
+==ERROR== ERR_NVGPUCTRPERM - The user does not have permission to access
+NVIDIA GPU Performance Counters on the target device 0.
+```
+
+The script detects this and prints guidance. To fix it, either:
+
+- **Run with sudo:** `sudo $(which python) gemm_opt_triton.py --all --ncu`, or run
+  the whole command under `sudo -E env PATH=$PATH ...` to keep your venv; **or**
+- **Allow non-admin profiling** permanently by setting the driver module option
+  `NVreg_RestrictProfilingToAdminUsers=0` and rebooting — see
+  <https://developer.nvidia.com/nvidia-development-tools-solutions-err-nvgpuctrperm>.
+
+> Note: because this benchmark box requires a password for `sudo`, the `--ncu`
+> path was validated up to the permission boundary (command construction, NVTX
+> isolation, and CSV parsing were tested); the live counter values come out when
+> you run it with profiling permission.
+
+## Example run (NVIDIA GB10 / DGX Spark, `--all --size 4096`)
+
+Numbers are illustrative and will differ on your hardware:
+
+```
+   #  stage                  dt        ms    TFLOPS   xNaive  %cuBLAS   peakMB  smemKB  regs  spill   rel_err
+  -----------------------------------------------------------------------------------------------------------
+   1  naive-uncoalesced    fp32    19.605      0.11     1.0x     0.1%    281.0      --    24      0   1.3e-06
+   2  coalesced            fp32     2.521      0.85     7.8x     1.0%    314.6      --    28      0   1.2e-06
+   3  shared-mem-tiling    fp32    15.659      8.78    80.1x    10.6%    503.3     8.0    64      0   0.0e+00
+   4  2d-block-tiling      fp32    11.927     11.52   105.2x    13.9%    503.3    16.0   128      0   0.0e+00
+   5  vectorized           fp32     9.104     15.10   137.8x    18.2%    503.3    32.0   255     44   0.0e+00
+   6  warp-tiling          fp32    11.659     11.79   107.6x    14.2%    503.3    32.0   224      0   0.0e+00
+   7  fp16-tensorcore      fp16     2.691     51.08   466.3x    61.5%    402.7    16.0   128      0   3.5e-04
+   8  double-buffering     fp16     3.574     38.45   351.0x    46.3%    402.7    48.0   134      0   3.7e-04
+   9  swizzling-l2         fp16     1.743     78.84   719.8x    95.0%    402.7    48.0   134      0   3.6e-04
+  10  autotuned            fp16     1.498     91.72   837.4x   110.5%    402.7    32.0   224      0   3.5e-04
+  11  persistent           fp16     1.588     86.53   789.9x   104.3%    402.7    96.0   255     20   3.5e-04
+  12  cublas-torch         fp16     1.656     82.98   757.6x   100.0%    503.3      --    --     --   3.7e-04
+```
+
+### What the metrics reveal
+
+- **Coalescing alone is worth ~8×**: stage 1 → 2 (0.11 → 0.85 TFLOPS) changes
+  *nothing but the memory access pattern* — same scalar-K kernel, same output —
+  yet flipping the lane vector from strided rows to contiguous columns lets the
+  hardware fuse each warp's loads into one transaction.
+- **Shared memory tracks the optimization exactly**: 0 → 8 → 16 → 32 KB as the
+  tile grows, then jumps to **48 KB at double buffering** (num_stages=4 keeps
+  several K-tiles resident at once). This is the on-chip cost of the pipeline.
+- **Register spilling explains the fp32 wall**: stage 5 (fp32, 128×128) needs
+  **255 registers and spills 44** — the accumulator no longer fits, so throughput
+  stalls. fp16 (stage 7+) does the same tile in ~128 regs with **zero spills**,
+  which is part of why the tensor-core switch is such a large jump.
+- **fp16 halves the memory footprint** (peakMB 503 → 403; `io_mb` in the CSV
+  shows 201 → 100 MB for the operands).
+- **The tensor-core transition (stage 7) and swizzling (stage 9) dominate**, and
+  the **autotuned kernel (stage 10) actually beats cuBLAS** here (110.5%): Triton's
+  search found a better schedule than the vendor library for 4096³ fp16 on GB10.
+  The **persistent kernel (stage 11) is autotuned + persistence**, so it also
+  clears cuBLAS (104.3%), landing just under the plain autotuned stage.
+
+The overall lesson matches the article: coalescing and tiling get you off the
+floor, but specialized compute (tensor cores) and a fully-tuned, well-pipelined
+schedule are where the real throughput lives — and the shared-memory / register
+metrics show the on-chip resource cost you pay to get there.
+
+## Storing results & plotting the charts
+
+Measurement is **decoupled from plotting**: the benchmark writes a JSON results
+store, and a separate script (`plotting/plot_gemm.py`) reads it to draw the charts.
+So you measure once and can re-plot (restyle, add charts, change which size to
+summarize) any time without touching the GPU.
+
+### 1. Measure and store
+
+```bash
+# Sweep every stage across several sizes -> results/sweep.json
+python gemm_opt_triton.py --sweep --sizes 512,1024,2048,4096 --out results/sweep.json
+
+# (optional) hardware counters -> results/ncu.json
+sudo $(which python) gemm_opt_triton.py --all --ncu --size 4096 --out results/ncu.json
+```
+
+The JSON store records the GPU name, timestamp, sizes, and one row per
+`(stage, size)` with all metrics (TFLOPS, `bandwidth_gbs`, shared memory,
+registers, spills, …). It's plain JSON — easy to diff, archive, or load into
+pandas.
+
+### 2. Plot from the stored results
+
+```bash
+python plotting/plot_gemm.py --in results/sweep.json --outdir charts
+```
+
+This reproduces the article's performance-analysis charts plus summaries, as
+PNGs in `charts/`:
+
+| File | Chart | Mirrors |
+|---|---|---|
+| `per_stage_vs_cublas.png` | Small-multiples grid: **each stage's throughput vs cuBLAS across matrix sizes** | The article's per-stage "kernel vs PyTorch" bar charts |
+| `throughput_by_stage.png` | TFLOPS progression across all 12 stages (fp32/fp16/cuBLAS colored), with a cuBLAS reference line | The article's overall progression |
+| `pct_of_cublas.png` | Efficiency (% of cuBLAS) per stage | The article's "% of PyTorch" figures |
+| `bandwidth_by_stage.png` | Effective memory bandwidth (GB/s) per stage | The article's Bandwidth (GB/s) column |
+| `speedup_by_stage.png` | Cumulative speedup (xNaive) per stage, log scale (`plotting/plot_speedup.py`) | The article's speedup ladder |
+| `ncu_counters.png` | Measured tensor-core % and L2 hit % per stage (only if `results/ncu.json` exists) | The article's NCU profiling section |
+
+`plotting/plot_gemm.py` options: `--in` (results JSON), `--outdir` (PNG directory),
+`--size` (which size the summary charts use; default = largest measured),
+`--ncu` (path to the optional counter JSON). Colors follow a CVD-safe palette
+(blue = Triton kernel / fp32, green = fp16, orange = cuBLAS).
+
+---
+
+# CUDA ladder
+
+`gemm_cuda.cu` is the raw-CUDA companion. Every stage is a **hand-written CUDA
+kernel** implementing one optimization from the same article / Simon Boehm's
+SGEMM series. The harness benchmarks and verifies each stage, stores the results,
+and the plot scripts draw the speedup ladder.
+
+Where the Triton version turns optimizations into *compiler knobs*, this version
+implements each one **by hand** — the coalesced access pattern, the shared-memory
+tiles, the register micro-tiles, the `float4` loads, the warp sub-tiling, and the
+WMMA tensor-core fragments are all written out explicitly.
+
+## Build & run
+
+The easiest path is `./run_ladders.sh --lang cuda` (build + benchmark + all CUDA
+charts). To do it by hand:
+
+```bash
+nvcc -O3 -arch=sm_121 gemm_cuda.cu -lcublas -o gemm_cuda
+./gemm_cuda --size 4096 --csv results/cuda_metrics.csv --json results/cuda.json
+python plotting/plot_speedup.py --in results/cuda_metrics.csv \
+    --out charts/cuda_speedup_by_stage.png \
+    --title "CUDA GEMM optimization ladder (NVIDIA GB10, 4096³)"
+```
+
+`-arch=sm_121` targets GB10 (Grace-Blackwell). Change it for another GPU
+(`sm_89` for RTX 4060, `sm_90` for H100, …). WMMA needs `sm_70+`.
+
+### Arguments (`gemm_cuda`)
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `--size N` | `4096` | Square problem size `M=N=K`. Must be a multiple of 128. |
+| `--stages LIST` | all | Comma-separated stage ids to run (or `all`). |
+| `--naive-max N` | `1024` | Cap for the two naive stages (they are `O(1)` work/thread and far slower). |
+| `--iters N` | `20` | Timed iterations per stage (naive stages use `max(3, N/4)`). |
+| `--warmup N` | `3` | Untimed warmup iterations per stage. |
+| `--profile` | off | One clean launch per stage, no reference GEMM / correctness check — for capturing a single kernel under `ncu`. |
+| `--csv PATH` | — | Write per-stage metrics to CSV. |
+| `--json PATH` | — | Write per-stage metrics to a JSON store (for re-plotting). |
+
+## The stages
+
+| # | Stage | Precision | What is hand-written |
+|---|---|---|---|
+| 1 | `naive-uncoalesced` | fp32 | 1 thread/output; consecutive threads stride **rows** → uncoalesced global access. |
+| 2 | `coalesced` | fp32 | Same kernel; consecutive threads span **columns** → the warp's accesses fuse. |
+| 3 | `smem-tiling` | fp32 | 32×32 shared-memory block tile, one output per thread. |
+| 4 | `2d-blocktiling` | fp32 | 64×64 tile, each thread computes a 4×4 **register** micro-tile. |
+| 5 | `vectorized` | fp32 | 128×128 tile, 8×8/thread, **128-bit `float4`** loads/stores, transposed `As`. |
+| 6 | `warptiling` | fp32 | 128×128 tile split into per-warp 64×64 sub-tiles (warp reuse hierarchy). |
+| 7 | `wmma-shared` | fp16 | First tensor-core stage: WMMA 16×16×16 fragments, fp32 accumulate, **keeping the shared-memory tiling** from stages 3–6, each warp a 2×2 fragment tile (operand reuse). |
+| 8 | `wmma-doublebuf` | fp16 | WMMA with a **256×128 tile, 4×4 warp layout (4×2 fragments/warp), a register-prefetch double buffer** overlapping the next tile's loads with tensor-core math, and **128-bit `int4`/`int2` vectorized loads** (carrying stage 5's `float4` step into the tensor-core path). Matches the article's WMMA kernel. Needs `size % 256 == 0`. |
+| 9 | `wmma-swizzled` | fp16 | Same double-buffered kernel with **grouped ("swizzled") block scheduling** (`GROUP_M=8`): `GROUP_M` tile-rows are walked together across all columns so concurrent blocks share A rows / B columns and hit in L2 (the article's swizzling / Triton stage 9). |
+| 10 | `wmma-pipelined` | fp16 | **Software pipelining via `cp.async`**: stages `PIPE_STAGES=3` K-tiles in shared memory through *asynchronous* global→shared copies, keeping several tiles in flight so future-tile copies overlap the current tile's tensor-core math — a deeper, truly-async double buffer. |
+| 11 | `wmma-persistent` | fp16 | **Persistent kernel**: launches exactly `#SMs` blocks (one resident per SM), each walking many output tiles via a grid-stride loop instead of one short-lived block per tile — amortizes launch/scheduling overhead. **Cumulative**: each tile is computed with the stage-10 `cp.async` software pipeline (both share the `wmma_pipe_tile` device function). |
+| 12 | `cublas` | fp16 | `cublasGemmEx` tensor-core path — the vendor reference to beat. |
+
+**Every stage keeps the previous stage's optimizations and adds one more** — the
+ladder is cumulative. (The first tensor-core stage, `wmma-shared`, already keeps
+the shared-memory tiling from stages 3–6, so "add tensor cores" is a real step up
+from warp tiling, not a naive from-scratch WMMA kernel.)
+
+Correctness for every stage is checked against a **pedantic (non-TF32) fp32
+cuBLAS reference** using the Frobenius-norm relative error
+`‖C−ref‖ / ‖ref‖` (robust to the near-zero output elements that random ±1 inputs
+produce). fp32 stages match to ~1e-7; fp16 stages to ~2.6e-4 (expected for fp16).
+
+## Example results (NVIDIA GB10, `--size 4096`)
+
+```
+  # stage              dt      size         ms    TFLOPS    xNaive  %cuBLAS    rel_err
+  ------------------------------------------------------------------------------------------
+  1 naive-uncoalesced  fp32    1024      9.960      0.22      1.0x     0.3%    5.9e-07
+  2 coalesced          fp32    1024      1.278      1.68      7.8x     2.1%    5.9e-07
+  3 smem-tiling        fp32    4096     75.579      1.82      8.4x     2.3%    0.0e+00
+  4 2d-blocktiling     fp32    4096     23.458      5.86     27.2x     7.4%    0.0e+00
+  5 vectorized         fp32    4096     10.727     12.81     59.4x    16.1%    0.0e+00
+  6 warptiling         fp32    4096      9.320     14.75     68.4x    18.6%    0.0e+00
+  7 wmma-shared        fp16    4096      8.944     15.37     71.3x    19.3%    2.6e-04
+  8 wmma-doublebuf     fp16    4096      3.551     38.70    179.5x    48.7%    2.6e-04
+  9 wmma-swizzled      fp16    4096      3.342     41.12    190.7x    51.7%    2.6e-04
+ 10 wmma-pipelined     fp16    4096      3.247     42.33    196.3x    53.3%    2.6e-04
+ 11 wmma-persistent    fp16    4096      3.302     41.63    193.1x    52.4%    2.6e-04
+ 12 cublas             fp16    4096      1.730     79.46    368.5x   100.0%    2.6e-04
+```
+
+> **Thermal note:** GB10 is a low-power integrated part, so under sustained load
+> (a long multi-size sweep, or the fp32 stages heating the chip before the fp16
+> ones) the clocks throttle and the fp16 stages — which cluster tightly around
+> 39–43 TFLOPS — can shuffle order by a few TFLOPS run-to-run. The table above is
+> a fresh, cooled single-size run; the multi-size sweep numbers scatter more.
+
+### What this shows (and how it differs from the Triton ladder)
+
+- **Coalescing alone is ~8×** (stage 1→2) — same as the Triton result; just the
+  memory access pattern.
+- **Tiling + registers + vectorization** climb from ~8× to ~60× — the classic
+  CUDA-core SGEMM progression.
+- **Tensor cores alone are not automatically faster.** The first tensor-core stage
+  (stage 7, `wmma-shared` — WMMA on top of the same shared-memory tiling) only
+  matches the fp32 warptiling kernel (~13.8 vs 14.6) — the tensor cores sit idle
+  waiting on memory. Simply "using tensor cores" is not a win without the memory
+  pipeline to feed them.
+- **Double buffering unlocks the tensor cores** (stage 8): overlapping the next
+  tile's global loads (now **128-bit `int4`/`int2` vectorized**, carrying stage 5's
+  `float4` step forward) with the current tile's MMA jumps throughput from ~15 to
+  **~39 TFLOPS — a ~2.6× step over warptiling.** This reproduces the article's
+  "WMMA beats warp tiling" result (there it was 1.27× on an RTX 4090; the step is
+  bigger here because our plain WMMA stage starts lower).
+- **Swizzling is a mild win here** (stage 9, ~41 vs ~39, roughly 1.05× but noisy).
+  The grouped block order raises L2 reuse; with the 256×128 double-buffered tiles
+  it moves the needle only a little (block ordering matters more when many
+  small-ish tiles contend for L2). Run-to-run it sometimes reads as flat — treat
+  it as neutral-to-slightly-positive on this kernel/GPU. (In the Triton ladder,
+  applied to smaller tiles, it was a bigger win — same knob, different regime.)
+- **Software pipelining (`cp.async`) is the biggest tensor-core win after double
+  buffering** (stage 10, **~39 → ~42 TFLOPS, ~1.1×**). Truly-async global→shared
+  copies keep several K-tiles in flight, so the transfers overlap the tensor-core
+  math better than the register-prefetch double buffer (which round-trips each
+  tile through registers), reaching **~53% of cuBLAS**.
+  *(Watch the tail:* `__pipeline_wait_prior(N)` must use a shrinking count near the
+  last tiles, or it returns early and reads a tile before its copy lands — a
+  subtle, nondeterministic bug the Frobenius check caught.)
+- **Persistent kernels are ~neutral for a big GEMM** (stage 11, 41.6 vs 42.3 —
+  within run-to-run noise). Stage 11 is **cumulative**: it computes each tile with
+  the exact stage-10 `cp.async` pipeline, then adds persistence — one block per SM
+  walking many tiles via a grid-stride loop instead of one short-lived block per
+  tile. That amortizes launch/scheduling overhead, but a 4096³ GEMM already has
+  hundreds of tiles saturating every SM, so there is little to amortize and it
+  lands right on top of stage 10. Persistent kernels pay off when launch cost
+  dominates (many small GEMMs, tail effects, or fused/producer-consumer
+  schedules), not here.
+- **The hand-written kernels top out at ~55% of cuBLAS (43 TFLOPS).** Closing the
+  rest needs the *full* CUTLASS machinery — `cp.async` multi-stage pipelining,
+  optimal WMMA/`wgmma` scheduling, and per-shape autotuning. On GB10 (Blackwell)
+  there is an extra gap: the **legacy `nvcuda::wmma` HMMA path is a compatibility
+  path, not the peak tensor-core path** (cuBLAS uses the newer instructions),
+  which is why even a well-written WMMA kernel lands well short of cuBLAS here.
+- **Contrast with Triton:** the Triton ladder's autotuned kernel hit **~93
+  TFLOPS and beat cuBLAS**, because Triton's compiler + `@triton.autotune`
+  supply exactly that pipelining/scheduling automatically. Hand-writing CUDA gets
+  you the *shape* of the curve — and, with double buffering, a real tensor-core
+  jump — but reaching the vendor library is the whole reason CUTLASS (and
+  Triton) exist.
+
+## Comparing the two ladders
+
+Three cross-ladder charts (read the stored CSV/JSON of both ladders — no GPU needed):
+
+- `charts/triton_vs_cuda_by_technique.png` (`plotting/plot_compare.py`) — grouped bars that
+  pair **each optimization technique** with the stage implementing it in each
+  ladder (not aligned by stage number, since CUDA spells out steps Triton fuses).
+  The clearest single comparison: at fp16 tensor cores Triton's `tl.dot` is
+  instantly efficient (~53 vs ~14 TFLOPS) while CUDA needs double-buffering +
+  `cp.async` to catch up; CUDA's `cp.async` software pipeline (~43) actually edges
+  Triton's double-buffer (~40); Triton's swizzling and autotuning then pull ahead.
+- `charts/triton_vs_cuda_runtime.png` (`plotting/plot_runtime_compare.py`) — the same
+  technique pairing, compared on kernel runtime instead of throughput.
+- `charts/marginal_speedup.png` (`plotting/compare_stages.py`) — per-stage marginal speedup
+  (each stage vs the one before) across sizes, one panel per ladder.
+
+---
+
+## Files
+
+**Ladders & driver**
+
+- `gemm_opt_triton.py` — Triton ladder: all stages, the benchmark harness, the
+  Nsight Compute profiler, the sweep runner, and the CLI.
+- `gemm_cuda.cu` — CUDA ladder: all hand-written kernels (through `cp.async`
+  pipelining + persistent) plus the benchmark / verify / store harness.
+- `run_ladders.sh` — **the driver**: benchmark either/both ladders across sizes,
+  regenerate every chart, and capture per-stage `.ncu-rep` reports.
+
+**Plotting (`plotting/`)**
+
+- `plot_gemm.py` — reads a Triton results JSON and writes the article-style charts.
+- `plot_speedup.py`, `plot_throughput.py` — per-stage speedup / throughput charts
+  (shared by both ladders).
+- `plot_compare.py`, `plot_runtime_compare.py`, `compare_stages.py` — the
+  Triton-vs-CUDA comparison charts.
+
+**Data & output**
+
+- `results/` — stored results: `sweep.json` (Triton sweep), `ncu.json` (Triton
+  counters), `cuda_metrics.csv`, `cuda.json`, `cuda_sweep.csv`, and `ncu/*.ncu-rep`.
+- `charts/` — all PNG charts (Triton, CUDA, and comparison).
+- `gemm_metrics.csv` — Triton single-size metrics (via `--csv`; includes the
+  `io_mb` pure-operand-footprint column).
