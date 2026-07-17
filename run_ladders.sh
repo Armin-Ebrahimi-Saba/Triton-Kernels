@@ -179,7 +179,9 @@ fi
 if [ "$DO_CUDA" = 1 ]; then
   echo; echo "### CUDA: build (arch=$ARCH) ###"
   [ -n "$NVCC" ] || { echo "nvcc not found. Add CUDA to PATH or set \$NVCC (e.g. NVCC=/usr/local/cuda-13.0/bin/nvcc)." >&2; exit 1; }
-  "$NVCC" -O3 -arch="$ARCH" gemm_cuda.cu -lcublas -o gemm_cuda || { echo "nvcc build failed" >&2; exit 1; }
+  # -lineinfo keeps the SASS->CUDA line mapping so ncu can show Source/SASS
+  # side by side. It does not affect codegen, so timings stay comparable.
+  "$NVCC" -O3 -lineinfo -arch="$ARCH" gemm_cuda.cu -lcublas -o gemm_cuda || { echo "nvcc build failed" >&2; exit 1; }
 
   echo; echo "### CUDA: per-size sweep (sizes=$SIZES) ###"
   IFS=',' read -ra SZ <<< "$SIZES"
@@ -258,13 +260,15 @@ if [ "$DO_NCU" = 1 ]; then
   ncu_fail=0
 
   if [ "$DO_CUDA" = 1 ]; then
-    [ -x ./gemm_cuda ] || "$NVCC" -O3 -arch="$ARCH" gemm_cuda.cu -lcublas -o gemm_cuda
+    [ -x ./gemm_cuda ] || "$NVCC" -O3 -lineinfo -arch="$ARCH" gemm_cuda.cu -lcublas -o gemm_cuda
     for id in $(cuda_ids); do
       out="$NCU_DIR/cuda_stage$(printf '%02d' "$id")"
       echo "-- ncu CUDA stage $id -> ${out}.ncu-rep --"
       # --profile makes the harness do ONE clean launch and skip the reference,
       # so the stage kernel is the only launch ncu captures.
-      "$NCU_BIN" --set "$NCU_SET" -f -o "$out" \
+      # --import-source yes bakes gemm_cuda.cu into the report, so the Source
+      # page still resolves if the .ncu-rep is opened elsewhere.
+      "$NCU_BIN" --set "$NCU_SET" --import-source yes -f -o "$out" \
         ./gemm_cuda --size "$NCU_SIZE" --stages "$id" --profile --warmup 0 --iters 1 \
         || { echo "   (ncu failed for CUDA stage $id)"; ncu_fail=1; }
     done
@@ -276,7 +280,7 @@ if [ "$DO_NCU" = 1 ]; then
       echo "-- ncu Triton stage $id -> ${out}.ncu-rep --"
       # The Triton harness marks its single profiled launch with an NVTX range
       # ("gemm_profile"); --nvtx-include isolates it from compile/autotune launches.
-      "$NCU_BIN" --set "$NCU_SET" -f --nvtx --nvtx-include "gemm_profile/" -o "$out" \
+      "$NCU_BIN" --set "$NCU_SET" --import-source yes -f --nvtx --nvtx-include "gemm_profile/" -o "$out" \
         python gemm_opt_triton.py --_profile_kernel "$id" --size "$NCU_SIZE" \
         || { echo "   (ncu failed for Triton stage $id)"; ncu_fail=1; }
     done

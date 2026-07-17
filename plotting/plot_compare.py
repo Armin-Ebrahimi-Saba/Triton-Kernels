@@ -34,9 +34,9 @@ TECHNIQUES = [
     ("warp\ntiling",       "warp-tiling",       "warptiling",         False),
     ("fp16 tensor cores\n(+ shared staging)", "fp16-tensorcore", "wmma-shared", False),
     ("double\nbuffering",  "double-buffering",  "wmma-doublebuf",     False),
-    ("software\npipelining", "double-buffering", "wmma-pipelined",    True),   # Triton: num_stages == double-buffer
-    ("swizzling\n(L2)",    "swizzling-l2",      "wmma-swizzled",      False),
-    ("persistent",         "persistent",        "wmma-persistent",    False),
+    ("software\npipelining", "double-buffering", "mma-pipelined",    True),   # Triton: num_stages == double-buffer
+    ("swizzling\n(L2)",    "swizzling-l2",      "mma-swizzled",      False),
+    ("persistent",         "persistent",        "mma-persistent-tuned",    False),
     ("autotuned",          "autotuned",         None,                 False),  # Triton-only
     ("cuBLAS",             "cublas-torch",      "cublas",             False),
 ]

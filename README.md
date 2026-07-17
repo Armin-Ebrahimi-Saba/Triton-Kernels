@@ -457,9 +457,9 @@ python plotting/plot_speedup.py --in results/cuda_metrics.csv \
 | 6 | `warptiling` | fp32 | 128×128 tile split into per-warp 64×64 sub-tiles (warp reuse hierarchy). |
 | 7 | `wmma-shared` | fp16 | First tensor-core stage: WMMA 16×16×16 fragments, fp32 accumulate, **keeping the shared-memory tiling** from stages 3–6, each warp a 2×2 fragment tile (operand reuse). |
 | 8 | `wmma-doublebuf` | fp16 | WMMA with a **256×128 tile, 4×4 warp layout (4×2 fragments/warp), a register-prefetch double buffer** overlapping the next tile's loads with tensor-core math, and **128-bit `int4`/`int2` vectorized loads** (carrying stage 5's `float4` step into the tensor-core path). Matches the article's WMMA kernel. Needs `size % 256 == 0`. |
-| 9 | `wmma-swizzled` | fp16 | Same double-buffered kernel with **grouped ("swizzled") block scheduling** (`GROUP_M=8`): `GROUP_M` tile-rows are walked together across all columns so concurrent blocks share A rows / B columns and hit in L2 (the article's swizzling / Triton stage 9). |
-| 10 | `wmma-pipelined` | fp16 | **Software pipelining via `cp.async`**: stages `PIPE_STAGES=3` K-tiles in shared memory through *asynchronous* global→shared copies, keeping several tiles in flight so future-tile copies overlap the current tile's tensor-core math — a deeper, truly-async double buffer. |
-| 11 | `wmma-persistent` | fp16 | **Persistent kernel**: launches exactly `#SMs` blocks (one resident per SM), each walking many output tiles via a grid-stride loop instead of one short-lived block per tile — amortizes launch/scheduling overhead. **Cumulative**: each tile is computed with the stage-10 `cp.async` software pipeline (both share the `wmma_pipe_tile` device function). |
+| 9 | `mma-swizzled` | fp16 | The double-buffered tile under **both swizzle levels**: (a) **grouped ("swizzled") block scheduling** (`--group-m`, default 4 — swept optimum) so concurrent blocks share A rows / B columns and hit in L2, and (b) a **CuTe-style SMEM XOR swizzle** (`Swizzle<3,3,3>` on A, `<3,3,4>` on B) that makes fragment loads bank-conflict-free. The XOR swizzle can't be expressed under the WMMA API (`load_matrix_sync` owns its SMEM addressing), so stages 9–11 switch to explicit **`ldmatrix` + `mma.sync.m16n8k16` PTX**. Kills the 16-way conflicts on 75% of shared-load wavefronts that the WMMA path suffered. |
+| 10 | `mma-pipelined` | fp16 | **Software pipelining via `cp.async`**: stages `PIPE_STAGES=4` K-tiles in shared memory through *asynchronous* global→shared copies (4 was autotuned on GB10 — it exactly fills the 48 KB static-SMEM limit; override with `nvcc -DPIPE_STAGES=N`), keeping several tiles in flight so future-tile copies overlap the current tile's tensor-core math — a deeper, truly-async double buffer. Cumulative: the `cp.async` *destinations* go through stage 9's XOR swizzle, so the staged tiles keep the bank-conflict-free layout. |
+| 11 | `mma-persistent-tuned` | fp16 | **Persistent kernel, autotuned** (see `stage11_autotune.cu`): launches exactly `#SMs` blocks (one resident per SM), each walking many output tiles via a grid-stride loop. On top of persistence it carries the config the knob sweep found best on GB10: **128×256×32 block tile, 64×64 warp tile** (4×8 m16n8 tiles/warp, 256 threads), a **4-stage `cp.async` pipeline in 96 KB of *dynamic* shared memory** (past the 48 KB static limit that constrains stage 10), **`GROUP_M=8` L2-grouped tile order**, **16-byte `cp.async` for both tiles** (the L1-bypass path), and geometry-specific XOR swizzles (**`Swizzle<2,3,3>` on A, `<3,3,5>` on B** — its 512-B B-row stride is a full 8-way bank conflict without them). Ends at **~98% of cuBLAS**. |
 | 12 | `cublas` | fp16 | `cublasGemmEx` tensor-core path — the vendor reference to beat. |
 
 **Every stage keeps the previous stage's optimizations and adds one more** — the
@@ -477,18 +477,18 @@ produce). fp32 stages match to ~1e-7; fp16 stages to ~2.6e-4 (expected for fp16)
 ```
   # stage              dt      size         ms    TFLOPS    xNaive  %cuBLAS    rel_err
   ------------------------------------------------------------------------------------------
-  1 naive-uncoalesced  fp32    1024      9.960      0.22      1.0x     0.3%    5.9e-07
-  2 coalesced          fp32    1024      1.278      1.68      7.8x     2.1%    5.9e-07
-  3 smem-tiling        fp32    4096     75.579      1.82      8.4x     2.3%    0.0e+00
-  4 2d-blocktiling     fp32    4096     23.458      5.86     27.2x     7.4%    0.0e+00
-  5 vectorized         fp32    4096     10.727     12.81     59.4x    16.1%    0.0e+00
-  6 warptiling         fp32    4096      9.320     14.75     68.4x    18.6%    0.0e+00
-  7 wmma-shared        fp16    4096      8.944     15.37     71.3x    19.3%    2.6e-04
-  8 wmma-doublebuf     fp16    4096      3.551     38.70    179.5x    48.7%    2.6e-04
-  9 wmma-swizzled      fp16    4096      3.342     41.12    190.7x    51.7%    2.6e-04
- 10 wmma-pipelined     fp16    4096      3.247     42.33    196.3x    53.3%    2.6e-04
- 11 wmma-persistent    fp16    4096      3.302     41.63    193.1x    52.4%    2.6e-04
- 12 cublas             fp16    4096      1.730     79.46    368.5x   100.0%    2.6e-04
+  1 naive-uncoalesced  fp32    1024      9.951      0.22      1.0x     0.3%    5.9e-07
+  2 coalesced          fp32    1024      1.277      1.68      7.8x     2.1%    5.9e-07
+  3 smem-tiling        fp32    4096     77.230      1.78      8.2x     2.3%    0.0e+00
+  4 2d-blocktiling     fp32    4096     21.380      6.43     29.8x     8.2%    0.0e+00
+  5 vectorized         fp32    4096     10.526     13.06     60.5x    16.6%    0.0e+00
+  6 warptiling         fp32    4096      9.423     14.59     67.6x    18.6%    0.0e+00
+  7 wmma-shared        fp16    4096      8.884     15.47     71.7x    19.7%    2.6e-04
+  8 wmma-doublebuf     fp16    4096      3.523     39.01    180.8x    49.7%    2.6e-04
+  9 mma-swizzled       fp16    4096      3.006     45.72    211.9x    58.3%    2.6e-04
+ 10 mma-pipelined      fp16    4096      2.605     52.76    244.5x    67.2%    2.6e-04
+ 11 mma-persistent-tuned fp16  4096      1.765     77.87    360.8x    99.2%    2.6e-04
+ 12 cublas             fp16    4096      1.751     78.47    363.6x   100.0%    2.6e-04
 ```
 
 > **Thermal note:** GB10 is a low-power integrated part, so under sustained load
@@ -514,41 +514,96 @@ produce). fp32 stages match to ~1e-7; fp16 stages to ~2.6e-4 (expected for fp16)
   **~39 TFLOPS — a ~2.6× step over warptiling.** This reproduces the article's
   "WMMA beats warp tiling" result (there it was 1.27× on an RTX 4090; the step is
   bigger here because our plain WMMA stage starts lower).
-- **Swizzling is a mild win here** (stage 9, ~41 vs ~39, roughly 1.05× but noisy).
-  The grouped block order raises L2 reuse; with the 256×128 double-buffered tiles
-  it moves the needle only a little (block ordering matters more when many
-  small-ish tiles contend for L2). Run-to-run it sometimes reads as flat — treat
-  it as neutral-to-slightly-positive on this kernel/GPU. (In the Triton ladder,
-  applied to smaller tiles, it was a bigger win — same knob, different regime.)
-- **Software pipelining (`cp.async`) is the biggest tensor-core win after double
-  buffering** (stage 10, **~39 → ~42 TFLOPS, ~1.1×**). Truly-async global→shared
-  copies keep several K-tiles in flight, so the transfers overlap the tensor-core
-  math better than the register-prefetch double buffer (which round-trips each
-  tile through registers), reaching **~53% of cuBLAS**.
+- **Two different "swizzles" fix two different problems** (stage 9, ~39 → ~46
+  TFLOPS, +18%). The grouped block order raises **L2** reuse (a grid-level,
+  global-memory effect), and the SMEM XOR swizzle removes **bank conflicts** (an
+  intra-block, shared-memory effect — the WMMA path was eating 16-way conflicts on
+  75% of shared-load wavefronts). They're orthogonal and compose; CUTLASS kernels
+  do both. Getting the second one required dropping `wmma::load_matrix_sync` for
+  raw `ldmatrix`/`mma.sync` PTX, because the WMMA API computes its own SMEM
+  addresses and can't be swizzled from outside.
+- **Software pipelining (`cp.async`) stacks on top** (stage 10, **~46 → ~52
+  TFLOPS**, with the 4-stage depth autotuned — depth 2 collapses, so the pipeline
+  needs at least 2 tiles in flight *ahead of* the consumer). Truly-async
+  global→shared copies replace the register-prefetch round-trip, killing the
+  long-scoreboard stalls the register double buffer left behind.
   *(Watch the tail:* `__pipeline_wait_prior(N)` must use a shrinking count near the
   last tiles, or it returns early and reads a tile before its copy lands — a
   subtle, nondeterministic bug the Frobenius check caught.)
-- **Persistent kernels are ~neutral for a big GEMM** (stage 11, 41.6 vs 42.3 —
-  within run-to-run noise). Stage 11 is **cumulative**: it computes each tile with
-  the exact stage-10 `cp.async` pipeline, then adds persistence — one block per SM
-  walking many tiles via a grid-stride loop instead of one short-lived block per
-  tile. That amortizes launch/scheduling overhead, but a 4096³ GEMM already has
-  hundreds of tiles saturating every SM, so there is little to amortize and it
-  lands right on top of stage 10. Persistent kernels pay off when launch cost
-  dominates (many small GEMMs, tail effects, or fused/producer-consumer
-  schedules), not here.
-- **The hand-written kernels top out at ~55% of cuBLAS (43 TFLOPS).** Closing the
-  rest needs the *full* CUTLASS machinery — `cp.async` multi-stage pipelining,
-  optimal WMMA/`wgmma` scheduling, and per-shape autotuning. On GB10 (Blackwell)
-  there is an extra gap: the **legacy `nvcuda::wmma` HMMA path is a compatibility
-  path, not the peak tensor-core path** (cuBLAS uses the newer instructions),
-  which is why even a well-written WMMA kernel lands well short of cuBLAS here.
+- **The searched schedule is the biggest single step** (stage 11,
+  `mma-persistent-tuned`, **~78 TFLOPS, +50% over stage 10, ~98% of cuBLAS**).
+  Persistence itself (one block per SM, grid-stride over tiles) is ~neutral at
+  4096 — what pays is the autotuned configuration it carries (see
+  `stage11_autotune.cu`): a **128×256×32 tile with a 64×64 warp tile** (32
+  independent MMAs per warp per K-step — NCU's warp latency drops 31 → 12
+  cycles/instruction), a **4-stage pipeline in 96 KB of dynamic shared memory**
+  (double stage 10's static limit), **L2-grouped tile ordering**, **16-byte
+  `cp.async` for both operands**, and geometry-matched XOR swizzles (its 512-B
+  B-row stride would be a full 8-way bank conflict unswizzled). It's the only
+  kernel in the ladder NCU classifies as *compute-bound* — and note its achieved
+  occupancy is a mere 14%: the CUTLASS-style trade of occupancy for ILP and
+  per-warp resources, working as intended.
+- **The hand-written ladder ends at ~98% of cuBLAS (78 vs 80 TFLOPS).** Two
+  ingredients closed what used to be a 2× gap: per-shape schedule search
+  (55% → 67%) and bank-conflict-free `mma.sync` fragments in place of the legacy
+  `nvcuda::wmma` path (67% → 98%). What cuBLAS still has in reserve at other
+  shapes — split-K, deeper instruction scheduling, per-arch MMA shapes — is
+  exactly the CUTLASS machinery, but for a plain 4096³ fp16 GEMM on GB10 the
+  ladder now demonstrates essentially all of it.
 - **Contrast with Triton:** the Triton ladder's autotuned kernel hit **~93
-  TFLOPS and beat cuBLAS**, because Triton's compiler + `@triton.autotune`
-  supply exactly that pipelining/scheduling automatically. Hand-writing CUDA gets
-  you the *shape* of the curve — and, with double buffering, a real tensor-core
-  jump — but reaching the vendor library is the whole reason CUTLASS (and
-  Triton) exist.
+  TFLOPS and beat cuBLAS-via-torch at this size**, with the compiler supplying
+  the pipelining, swizzling, and instruction selection automatically. The CUDA
+  ladder now matches the vendor library too — but it took explicit `ldmatrix`/
+  `mma` PTX, a hand-derived XOR swizzle, and a purpose-built autotuner to get
+  there. That asymmetry of effort is the whole reason CUTLASS (and Triton) exist.
+
+## Autotuning stage 11 on your own hardware (`stage11_autotune.cu`)
+
+Stage 11's shipped configuration (128×256×32 tile, 64×64 warp tile, 4 pipeline
+stages, `GROUP_M=8`) was found by a knob sweep **on a GB10** — on a different
+GPU the best point will move (different SM count, shared-memory size, DRAM
+bandwidth, register file). `stage11_autotune.cu` is that sweep, kept in the
+repo so you can rerun it anywhere. Its kernel is structurally identical to the
+shipping `k_mma_persistent_tuned` — cp.async pipeline, XOR-swizzled SMEM
+(`Swizzle<3,3,log2(row-stride)-3>`, derived per geometry), `ldmatrix`/`mma.sync`
+fragments — so its winners transfer 1:1 to the `P11_*` defines:
+
+```bash
+# 1. Build (set -arch to your GPU: sm_80 A100, sm_86 RTX30, sm_89 RTX40, sm_90 H100, ...)
+nvcc -O3 -arch=sm_121 stage11_autotune.cu -lcublas -o stage11_autotune
+
+# 2. Run at the size(s) you care about
+./stage11_autotune --size 4096 --iters 15
+./stage11_autotune --size 8192 --iters 8      # optima can shift with size!
+```
+
+Every config is checked against a cuBLAS fp16/fp32 reference before timing
+(`FAIL` = wrong results, it is never ranked), infeasible configs are skipped
+with a reason (`smem > optin`, size not divisible by the tile), and the run
+ends with a ranking table.
+
+**The knobs** (template arguments of `run_cfg<...>`), one line per config:
+
+```
+//       BM  BN  BK  WM WN  PS  GM BCH MINB
+run_cfg<128,256,32, 64,64,  4,  8, 16,  1>();
+```
+
+- `BM,BN,BK` — block tile. Threads/block = `(BM/WM)*(BN/WN)*32`; SMEM/config =
+  `PS*(BM*BK + BK*BN)*2` bytes (printed in the ranking).
+- `WM,WN` — per-warp output tile (fragment reuse vs. register pressure).
+- `PS` — `cp.async` pipeline depth. Dynamic SMEM, so it may exceed 48 KB up to
+  the device's opt-in limit (printed at startup).
+- `GM` — L2-grouped tile order (`0` = plain row-major; matters most at large sizes).
+- `BCH` — B-tile copy width in bytes (16 = the `.cg` L1-bypass path, 8 = narrow).
+- `MINB` — `__launch_bounds__` min-blocks (register cap; rarely helps).
+
+**Suggested workflow**: run the current list as-is (it brackets the GB10
+winner), then edit the `run_cfg` list in `main()` to bisect around whatever
+wins on your part — one round of ~8 neighbors is usually enough to converge.
+Fold the winner back into `gemm_cuda.cu` by editing the `P11_*` defines above
+`k_wmma_persistent_tuned` (they map 1:1 to the template arguments; `MINB` has
+no `P11_` counterpart — leave it at 1).
 
 ## Comparing the two ladders
 

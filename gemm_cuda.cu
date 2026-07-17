@@ -14,9 +14,13 @@
 //   stage 6  warptiling           128x128 tile with explicit warp sub-tiles
 //   stage 7  wmma-shared          fp16 WMMA tensor cores + shared-mem staging
 //   stage 8  wmma-doublebuf       256x128 tile, register-prefetch double buffer
-//   stage 9  wmma-swizzled        + grouped ("swizzled") block order for L2 reuse
-//   stage 10 wmma-pipelined       + cp.async multi-stage software pipeline
-//   stage 11 wmma-persistent      + persistent grid-stride kernel (one block/SM)
+//   stage 9  mma-swizzled         + grouped ("swizzled") block order for L2 reuse
+//                                 + SMEM XOR swizzle (bank-conflict-free
+//                                 ldmatrix/mma PTX; stages 9-11 all carry it)
+//   stage 10 mma-pipelined        + cp.async multi-stage software pipeline
+//   stage 11 mma-persistent-tuned + persistent grid-stride kernel (one block/SM),
+//                                 autotuned: 128x256x32 tile, 64x64 warp tile,
+//                                 4-stage pipe (96 KB dynamic SMEM), L2 grouping
 //   stage 12 cublas               cuBLAS fp16 -- the vendor reference to beat
 //
 // Build:  nvcc -O3 -arch=sm_121 gemm_cuda.cu -lcublas -o gemm_cuda
@@ -389,23 +393,156 @@ __device__ __forceinline__ void wmma_db_tile(int blockRow,int blockCol,
     }
 }
 
-template<bool SWIZZLE>
+// Stage 8: plain row-major block->tile map (2D grid).
 __global__ void __launch_bounds__(512)
-k_wmma_doublebuf(int M,int N,int K,const half*A,const half*B,float*C,
-                 int GROUP_M,int NTM,int NTN){
-    int tile_m, tile_n;                             // this block's output-tile coordinates
-    if(SWIZZLE){                                     // grouped L2-friendly ordering (1D grid)
-        int pid=blockIdx.x;                         // flat block index
-        int num_in_group=GROUP_M*NTN;               // blocks per GROUP_M-tall band
-        int group_id=pid/num_in_group;              // which band
-        int first_m=group_id*GROUP_M;               // first tile-row of the band
-        int gsize=min(NTM-first_m,GROUP_M);         // band height (clamped at the edge)
-        tile_m=first_m+(pid%gsize);                 // row walks fastest within the band
-        tile_n=(pid%num_in_group)/gsize;            // then column
-    } else {                                        // plain row-major block map (2D grid)
-        tile_m=blockIdx.y; tile_n=blockIdx.x;
+k_wmma_doublebuf(int M,int N,int K,const half*A,const half*B,float*C){
+    wmma_db_tile(blockIdx.y*DB_BM, blockIdx.x*DB_BN, M,N,K,A,B,C);   // one tile
+}
+
+// ===========================================================================
+// Stage 9: the double-buffered tile under (a) a grouped ("swizzled")
+// L2-friendly block ordering AND (b) shared-memory XOR swizzling (CuTe-style
+// Swizzle<B,M,S>) -- both swizzle levels together. Same 256x128x16 tile and
+// register-prefetch double buffer as stage 8.
+//
+// Why a separate kernel: wmma::load_matrix_sync computes its own shared-memory
+// addresses internally, so an XOR swizzle can't be injected under the WMMA API.
+// This stage therefore loads fragments with explicit `ldmatrix` PTX (whose
+// per-lane addresses we control and can swizzle) and multiplies with
+// `mma.sync.m16n8k16` PTX. Each warp still owns a 64x32 output = 4x4 grid of
+// 16x8 MMA tiles (stage 8's 4x2 grid of 16x16s, split in half along N).
+//
+// The bank problem being solved (unswizzled WMMA path, measured before the
+// switch: 16-way conflicts on 75% of shared-load wavefronts):
+//   * Bs rows are BN=128 halves = 256 B apart. An ldmatrix B-fragment load takes
+//     one 16-B chunk from each of 8..16 consecutive k-rows -- all on the SAME
+//     banks (256 % 128 == 0) -> heavy conflicts.
+//   * As rows are BK=16 halves = 32 B apart -> rows r and r+4 alias -> 2-way.
+// The fix is CuTe's Swizzle<B,M,S> applied to the half-element offset:
+//     offset ^= ((offset >> (M+S)) & ((1<<B)-1)) << M     (ZZZ ^= YYY)
+// i.e. XOR the low row bits into the 16-B-chunk index (bits M..M+B-1) so the
+// chunks of a fragment load spread over all 8 chunk slots of a 128-B bank line:
+//   * As: Swizzle<3,3,3>  (row bits start at bit 6:  32-B rows)
+//   * Bs: Swizzle<3,3,4>  (row bits start at bit 7: 256-B rows)
+// Both the vectorized cooperative stores and the ldmatrix loads apply the same
+// swizzle, and the XOR only permutes 16-B chunks within a 128-B line, so stores
+// stay conflict-free and vector alignment is preserved.
+// ===========================================================================
+template<int B,int M,int S>
+__device__ __forceinline__ int swizzle_off(int offset){
+    return offset ^ (((offset >> (M+S)) & ((1<<B)-1)) << M);   // ZZZ ^= YYY
+}
+
+__device__ __forceinline__ void mma_smemswz_tile(int blockRow,int blockCol,
+                 int M,int N,int K,const half*A,const half*B,float*C){
+    const int BN=DB_BN, BK=DB_BK;                   // 256 x 128 tile, BK=16
+    __shared__ __align__(16) half As[2][DB_BM*DB_BK];   // double-buffered A tile
+    __shared__ __align__(16) half Bs[2][DB_BK*DB_BN];   // double-buffered B tile
+    const int tid=threadIdx.x, lane=tid%WARPSIZE;
+    const int warpId=tid/WARPSIZE;
+    const int warpRow=warpId/(BN/32);               // 4x4 warp grid, 64x32 per warp
+    const int warpCol=warpId%(BN/32);
+    // Cooperative-store geometry (identical to stage 8/9), but the SMEM side of
+    // each vector store goes through the swizzle.
+    const int aRow=tid/2,  aCol=(tid%2)*8;          // this thread's 8-half A chunk
+    const int bRow=tid/32, bCol=(tid%32)*4;         // this thread's 4-half B chunk
+    const int sAst=swizzle_off<3,3,3>(aRow*BK+aCol);   // swizzled A store offset
+    const int sBst=swizzle_off<3,3,4>(bRow*BN+bCol);   // swizzled B store offset
+    // Per-lane ldmatrix source offsets (swizzled once; constant across K-tiles).
+    // ldmatrix.x4 takes one 16-B row-segment address per lane, 8 lanes per 8x8:
+    //   A (no trans):  lanes 0-15 -> rows r0..r0+15 at k-col 0, lanes 16-31 -> k-col 8
+    //   B (.trans):    lanes 0-15 -> k-rows 0..15 at n-col n0, lanes 16-31 -> n0+8
+    int aLd[4], bLd[2];
+    #pragma unroll
+    for(int m=0;m<4;m++){                            // 4 A fragments (16x16) per warp
+        int r=warpRow*64+m*16+(lane%16), ch=(lane/16)*8;
+        aLd[m]=swizzle_off<3,3,3>(r*BK+ch);
     }
-    wmma_db_tile(tile_m*DB_BM, tile_n*DB_BN, M,N,K,A,B,C);   // one tile
+    #pragma unroll
+    for(int p=0;p<2;p++){                            // 2 B loads, each covering two 16x8 tiles
+        int kr=lane%16, nc=warpCol*32+p*16+(lane/16)*8;
+        bLd[p]=swizzle_off<3,3,4>(kr*BN+nc);
+    }
+    float acc[4][4][4];                              // [m][n][reg]: 4x4 grid of m16n8 tiles
+    #pragma unroll
+    for(int m=0;m<4;m++) for(int n=0;n<4;n++) for(int i=0;i<4;i++) acc[m][n][i]=0.0f;
+    __syncthreads();                                 // safe reuse of shared mem
+
+    // ---- preload the first K-tile (global -> registers -> shared buffer 0) ----
+    int4 rA; int2 rB;
+    rA = *reinterpret_cast<const int4*>(&A[(blockRow+aRow)*K + aCol]);
+    rB = *reinterpret_cast<const int2*>(&B[bRow*N + blockCol + bCol]);
+    *reinterpret_cast<int4*>(&As[0][sAst]) = rA;     // swizzled 16-B store
+    *reinterpret_cast<int2*>(&Bs[0][sBst]) = rB;     // swizzled  8-B store
+    __syncthreads();
+
+    int cur=0;
+    for(int bk=0;bk<K;bk+=BK){
+        const int nextbk=bk+BK; const bool hasNext=nextbk<K;
+        if(hasNext){                                 // prefetch next tile into registers
+            rA = *reinterpret_cast<const int4*>(&A[(blockRow+aRow)*K + nextbk + aCol]);
+            rB = *reinterpret_cast<const int2*>(&B[(nextbk+bRow)*N + blockCol + bCol]);
+        }
+        // ---- fragment loads via ldmatrix (conflict-free thanks to the swizzle) ----
+        uint32_t a[4][4], b[4][2];
+        #pragma unroll
+        for(int m=0;m<4;m++){
+            uint32_t sa=(uint32_t)__cvta_generic_to_shared(&As[cur][aLd[m]]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(a[m][0]),"=r"(a[m][1]),"=r"(a[m][2]),"=r"(a[m][3]) : "r"(sa));
+        }
+        #pragma unroll
+        for(int p=0;p<2;p++){                        // x4.trans = B tiles 2p and 2p+1
+            uint32_t sb=(uint32_t)__cvta_generic_to_shared(&Bs[cur][bLd[p]]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(b[2*p][0]),"=r"(b[2*p][1]),"=r"(b[2*p+1][0]),"=r"(b[2*p+1][1]) : "r"(sb));
+        }
+        #pragma unroll
+        for(int m=0;m<4;m++)
+            #pragma unroll
+            for(int n=0;n<4;n++)                     // 4x4 outer product on the tensor cores
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(acc[m][n][0]),"+f"(acc[m][n][1]),"+f"(acc[m][n][2]),"+f"(acc[m][n][3])
+                    : "r"(a[m][0]),"r"(a[m][1]),"r"(a[m][2]),"r"(a[m][3]),
+                      "r"(b[n][0]),"r"(b[n][1]));
+        __syncthreads();                             // done reading buffer[cur]
+        if(hasNext){                                 // publish the prefetched tile
+            cur^=1;
+            *reinterpret_cast<int4*>(&As[cur][sAst]) = rA;
+            *reinterpret_cast<int2*>(&Bs[cur][sBst]) = rB;
+            __syncthreads();
+        }
+    }
+    // mma.m16n8k16 accumulator layout: lane group g=lane/4 owns rows g and g+8,
+    // thread-in-group t=lane%4 owns cols 2t, 2t+1 -> two float2 stores per tile.
+    const int grp=lane/4, tig=lane%4;
+    #pragma unroll
+    for(int m=0;m<4;m++)
+        #pragma unroll
+        for(int n=0;n<4;n++){
+            int row=blockRow+warpRow*64+m*16+grp, col=blockCol+warpCol*32+n*8+tig*2;
+            *reinterpret_cast<float2*>(&C[row*N+col])     = make_float2(acc[m][n][0],acc[m][n][1]);
+            *reinterpret_cast<float2*>(&C[(row+8)*N+col]) = make_float2(acc[m][n][2],acc[m][n][3]);
+        }
+}
+
+__global__ void __launch_bounds__(512)
+k_mma_swizzled(int M,int N,int K,const half*A,const half*B,float*C,
+              int GROUP_M,int NTM,int NTN){
+    int tile_m, tile_n;
+    if(GROUP_M>0){                                   // same L2-swizzled map as stage 9
+        int pid=blockIdx.x;
+        int num_in_group=GROUP_M*NTN;
+        int group_id=pid/num_in_group;
+        int first_m=group_id*GROUP_M;
+        int gsize=min(NTM-first_m,GROUP_M);
+        tile_m=first_m+(pid%gsize);
+        tile_n=(pid%num_in_group)/gsize;
+    } else {                                         // GROUP_M=0: plain row-major order
+        tile_m=blockIdx.x/NTN; tile_n=blockIdx.x%NTN;
+    }
+    mma_smemswz_tile(tile_m*DB_BM, tile_n*DB_BN, M,N,K,A,B,C);
 }
 
 // ===========================================================================
@@ -415,25 +552,43 @@ k_wmma_doublebuf(int M,int N,int K,const half*A,const half*B,float*C,
 // tiles in flight so the copies of future tiles overlap the tensor-core math of
 // the current one -- a deeper, truly-async version of double buffering.
 //
-// One output tile's worth, factored out so BOTH the per-tile kernel (stage 10)
-// and the persistent kernel (stage 11) reuse the exact same cp.async pipeline --
-// the persistent stage is thus cumulative: persistent + software pipelining.
+// One output tile's worth, factored out into its own function (stage 11 used to
+// share it, but now carries its own autotuned pipeline -- see below).
 // ===========================================================================
-#define PIPE_STAGES 3
-__device__ __forceinline__ void wmma_pipe_tile(int blockRow,int blockCol,
+#ifndef PIPE_STAGES                                 // overridable: nvcc -DPIPE_STAGES=N (autotuning)
+#define PIPE_STAGES 4                               // autotuned on GB10: 4 > 3 (+10%); 4 stages x 12 KB
+#endif                                              // = 48 KB = the static-SMEM limit, so 4 is also max
+// Cumulative: stage 9's XOR-swizzled SMEM + ldmatrix/mma fragment path, with the
+// register double buffer replaced by the PIPE_STAGES-deep cp.async pipeline.
+// The cp.async *destinations* go through the same Swizzle<3,3,3>/<3,3,4> as the
+// stage-9 stores, so the staged tiles have the identical bank-conflict-free layout.
+__device__ __forceinline__ void mma_pipe_tile(int blockRow,int blockCol,
                  int M,int N,int K,const half*A,const half*B,float*C){
     const int BN=DB_BN, BK=DB_BK;                   // 256 x 128 tile, BK=16
-    __shared__ half As[PIPE_STAGES][DB_BM*DB_BK];   // circular buffer of A tiles
-    __shared__ half Bs[PIPE_STAGES][DB_BK*DB_BN];   // circular buffer of B tiles
-    const int tid=threadIdx.x;
+    __shared__ __align__(16) half As[PIPE_STAGES][DB_BM*DB_BK];   // circular buffer of A tiles
+    __shared__ __align__(16) half Bs[PIPE_STAGES][DB_BK*DB_BN];   // circular buffer of B tiles
+    const int tid=threadIdx.x, lane=tid%WARPSIZE;
     const int warpId=tid/WARPSIZE;
-    const int warpRow=warpId/(BN/32);               // 4x4 warp grid
+    const int warpRow=warpId/(BN/32);               // 4x4 warp grid, 64x32 per warp
     const int warpCol=warpId%(BN/32);
     const int aRow=tid/2,  aCol=(tid%2)*8;          // this thread's 16-byte (8-half) A chunk
     const int bRow=tid/32, bCol=(tid%32)*4;         // this thread's 8-byte (4-half) B chunk
-    wmma::fragment<wmma::accumulator,WMMA_M,WMMA_N,WMMA_K,float> c[4][2];
+    const int sAst=swizzle_off<3,3,3>(aRow*BK+aCol);   // swizzled A copy destination
+    const int sBst=swizzle_off<3,3,4>(bRow*BN+bCol);   // swizzled B copy destination
+    int aLd[4], bLd[2];                             // swizzled per-lane ldmatrix offsets
     #pragma unroll
-    for(int m=0;m<4;m++) for(int n=0;n<2;n++) wmma::fill_fragment(c[m][n],0.0f);
+    for(int m=0;m<4;m++){
+        int r=warpRow*64+m*16+(lane%16), ch=(lane/16)*8;
+        aLd[m]=swizzle_off<3,3,3>(r*BK+ch);
+    }
+    #pragma unroll
+    for(int p=0;p<2;p++){
+        int kr=lane%16, nc=warpCol*32+p*16+(lane/16)*8;
+        bLd[p]=swizzle_off<3,3,4>(kr*BN+nc);
+    }
+    float acc[4][4][4];                              // [m][n][reg]: 4x4 grid of m16n8 tiles
+    #pragma unroll
+    for(int m=0;m<4;m++) for(int n=0;n<4;n++) for(int i=0;i<4;i++) acc[m][n][i]=0.0f;
     __syncthreads();                                 // safe shared reuse across tiles (persistent loop)
 
     const int numK=K/BK;                             // number of K-tiles
@@ -441,8 +596,8 @@ __device__ __forceinline__ void wmma_pipe_tile(int blockRow,int blockCol,
     #pragma unroll
     for(int s=0;s<PIPE_STAGES-1;s++){
         int koff=s*BK;
-        __pipeline_memcpy_async(&As[s][aRow*BK+aCol], &A[(blockRow+aRow)*K+koff+aCol], 16);   // 8 halves
-        __pipeline_memcpy_async(&Bs[s][bRow*BN+bCol], &B[(koff+bRow)*N+blockCol+bCol], 8);    // 4 halves
+        __pipeline_memcpy_async(&As[s][sAst], &A[(blockRow+aRow)*K+koff+aCol], 16);   // 8 halves
+        __pipeline_memcpy_async(&Bs[s][sBst], &B[(koff+bRow)*N+blockCol+bCol], 8);    // 4 halves
         __pipeline_commit();                         // group these copies as one pipeline stage
     }
     for(int k=0;k<numK;k++){
@@ -453,51 +608,183 @@ __device__ __forceinline__ void wmma_pipe_tile(int blockRow,int blockCol,
         __pipeline_wait_prior(keep);                 // block until tile k's copy has landed
         __syncthreads();
         int cs=k%PIPE_STAGES;                        // shared buffer holding tile k
-        wmma::fragment<wmma::matrix_a,WMMA_M,WMMA_N,WMMA_K,half,wmma::row_major> a[4];
-        wmma::fragment<wmma::matrix_b,WMMA_M,WMMA_N,WMMA_K,half,wmma::row_major> b[2];
+        uint32_t a[4][4], b[4][2];
         #pragma unroll
-        for(int m=0;m<4;m++) wmma::load_matrix_sync(a[m],&As[cs][(warpRow*64+m*16)*BK],BK);
+        for(int m=0;m<4;m++){
+            uint32_t sa=(uint32_t)__cvta_generic_to_shared(&As[cs][aLd[m]]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(a[m][0]),"=r"(a[m][1]),"=r"(a[m][2]),"=r"(a[m][3]) : "r"(sa));
+        }
         #pragma unroll
-        for(int n=0;n<2;n++) wmma::load_matrix_sync(b[n],&Bs[cs][warpCol*32+n*16],BN);
+        for(int p=0;p<2;p++){                        // x4.trans = B tiles 2p and 2p+1
+            uint32_t sb=(uint32_t)__cvta_generic_to_shared(&Bs[cs][bLd[p]]);
+            asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                : "=r"(b[2*p][0]),"=r"(b[2*p][1]),"=r"(b[2*p+1][0]),"=r"(b[2*p+1][1]) : "r"(sb));
+        }
         #pragma unroll
-        for(int m=0;m<4;m++) for(int n=0;n<2;n++)
-            wmma::mma_sync(c[m][n],a[m],b[n],c[m][n]);
+        for(int m=0;m<4;m++)
+            #pragma unroll
+            for(int n=0;n<4;n++)                     // 4x4 outer product on the tensor cores
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                    : "+f"(acc[m][n][0]),"+f"(acc[m][n][1]),"+f"(acc[m][n][2]),"+f"(acc[m][n][3])
+                    : "r"(a[m][0]),"r"(a[m][1]),"r"(a[m][2]),"r"(a[m][3]),
+                      "r"(b[n][0]),"r"(b[n][1]));
         __syncthreads();                             // done reading buffer cs before it's refilled
         int f=k+(PIPE_STAGES-1);                     // tile to prefetch now
         if(f<numK){
             int st=f%PIPE_STAGES, koff=f*BK;
-            __pipeline_memcpy_async(&As[st][aRow*BK+aCol], &A[(blockRow+aRow)*K+koff+aCol], 16);
-            __pipeline_memcpy_async(&Bs[st][bRow*BN+bCol], &B[(koff+bRow)*N+blockCol+bCol], 8);
+            __pipeline_memcpy_async(&As[st][sAst], &A[(blockRow+aRow)*K+koff+aCol], 16);
+            __pipeline_memcpy_async(&Bs[st][sBst], &B[(koff+bRow)*N+blockCol+bCol], 8);
             __pipeline_commit();
         }
     }
     // k=numK-1 waited with keep=0, so all cp.async are drained here -> the shared
     // buffers are free for the next tile in the persistent grid-stride loop.
+    const int grp=lane/4, tig=lane%4;               // mma.m16n8k16 accumulator layout
     #pragma unroll
-    for(int m=0;m<4;m++) for(int n=0;n<2;n++){
-        int cRow=blockRow+warpRow*64+m*16, cCol=blockCol+warpCol*32+n*16;
-        wmma::store_matrix_sync(&C[cRow*N+cCol],c[m][n],N,wmma::mem_row_major);
-    }
+    for(int m=0;m<4;m++)
+        #pragma unroll
+        for(int n=0;n<4;n++){
+            int row=blockRow+warpRow*64+m*16+grp, col=blockCol+warpCol*32+n*8+tig*2;
+            *reinterpret_cast<float2*>(&C[row*N+col])     = make_float2(acc[m][n][0],acc[m][n][1]);
+            *reinterpret_cast<float2*>(&C[(row+8)*N+col]) = make_float2(acc[m][n][2],acc[m][n][3]);
+        }
 }
 
 __global__ void __launch_bounds__(512)
-k_wmma_pipelined(int M,int N,int K,const half*A,const half*B,float*C){
-    wmma_pipe_tile(blockIdx.y*DB_BM, blockIdx.x*DB_BN, M,N,K,A,B,C);   // one tile per block
+k_mma_pipelined(int M,int N,int K,const half*A,const half*B,float*C){
+    mma_pipe_tile(blockIdx.y*DB_BM, blockIdx.x*DB_BN, M,N,K,A,B,C);   // one tile per block
 }
 
 // ===========================================================================
-// Stage 11: persistent kernel. Launch exactly gridDim = (#SMs) blocks -- one
-// resident block per SM -- and have each block walk MANY output tiles via a
-// grid-stride loop, instead of one short-lived block per tile. This amortizes
-// launch/scheduling overhead and keeps each block's weights/pipeline warm.
-// Cumulative: each tile is computed with the stage-11 cp.async software pipeline.
+// Stage 11: persistent kernel, AUTOTUNED (see stage11_autotune.cu). Launch
+// exactly gridDim = (#SMs) blocks -- one resident block per SM -- and have each
+// block walk MANY output tiles via a grid-stride loop. On top of the persistent
+// launch this folds in the config a 3-round knob sweep found best on GB10:
+//
+//   128x256x32 block tile, 64x64 warp tile (2x4 warp grid, 256 threads)
+//     -- fat warp tiles: each fragment is reused 4x4 instead of 4x2 (+13%)
+//     -- BK=32: two MMA steps per staged tile, half the syncs per K (+3%)
+//   PIPE_STAGES 4 at 24 KB/stage = 96 KB SMEM -> DYNAMIC shared memory with
+//     cudaFuncAttributeMaxDynamicSharedMemorySize (the 48 KB static limit is
+//     exactly why the ladder's stage-10 kernel could never reach this config)
+//   GROUP_M=8 grouped (L2-swizzled) tile order in the grid-stride loop --
+//     stage 9's trick, worth +27% at 8192 where row-major order thrashes L2
+//   16-byte cp.async for BOTH tiles: only 16-B copies take the .cg L1-bypass
+//     path (the stage-10 kernel's 8-B B-tile copies do not) (+3-7%)
+//
+// Measured: 53.9 TFLOP/s at 4096 (vs 45.7 before), 57.2 at 8192.
 // ===========================================================================
-__global__ void __launch_bounds__(512)
-k_wmma_persistent(int M,int N,int K,const half*A,const half*B,float*C,int NTM,int NTN){
-    const int total=NTM*NTN;                         // number of output tiles
-    for(int tile=blockIdx.x; tile<total; tile+=gridDim.x){   // grid-stride over tiles
-        int tm=tile/NTN, tn=tile%NTN;               // tile row / col
-        wmma_pipe_tile(tm*DB_BM, tn*DB_BN, M,N,K,A,B,C);   // one tile, software-pipelined
+#define P11_BM 128                                  // block tile M
+#define P11_BN 256                                  // block tile N
+#define P11_BK 32                                   // K-tile depth (2 x WMMA_K)
+#define P11_WM 64                                   // warp tile M
+#define P11_WN 64                                   // warp tile N
+#define P11_PS 4                                    // cp.async pipeline stages
+#define P11_GM 8                                    // L2 tile-order group height
+#define P11_THREADS ((P11_BM/P11_WM)*(P11_BN/P11_WN)*32)   // 2x4 warps = 256
+#define P11_SMEM ((size_t)P11_PS*(P11_BM*P11_BK+P11_BK*P11_BN)*sizeof(half))   // 96 KB
+
+// Cumulative: the autotuned persistent kernel with stage-9's SMEM XOR swizzle.
+// The 128x256x32 geometry needs DIFFERENT swizzle parameters than stages 9/10:
+//   * As rows are BK=32 halves = 64 B (4 chunks/row, row bits start at bit 5) ->
+//     Swizzle<2,3,3>: XOR row bits 1-2 (offset bits 6-7) into chunk bits 0-1,
+//     which spreads an ldmatrix column of 8 rows over slots {0,4,1,5,2,6,3,7}.
+//   * Bs rows are BN=256 halves = 512 B (row bits start at bit 8) ->
+//     Swizzle<3,3,5>: XOR row bits 0-2 (offset bits 8-10) into chunk bits 0-2.
+__global__ void __launch_bounds__(P11_THREADS)
+k_mma_persistent_tuned(int M,int N,int K,const half* __restrict__ A,const half* __restrict__ B,
+                  float* __restrict__ C,int NTM,int NTN){
+    constexpr int BM=P11_BM, BN=P11_BN, BK=P11_BK, PS=P11_PS;
+    extern __shared__ __align__(16) half smem[];     // dynamic: PS*(BM*BK + BK*BN) halves
+    half* As = smem;                                 // PS staged A tiles
+    half* Bs = smem + (size_t)PS*BM*BK;              // PS staged B tiles
+    const int tid=threadIdx.x, lane=tid%WARPSIZE, warpId=tid/WARPSIZE;
+    const int warpRow=warpId/(BN/P11_WN);            // 2x4 warp grid
+    const int warpCol=warpId%(BN/P11_WN);
+    constexpr int MF=P11_WM/16, NF=P11_WN/8;         // 4 A-frags x 8 m16n8 tiles per warp
+    constexpr int ACH=BM*BK/8;                       // 16-B chunks in an A tile
+    constexpr int BCH=BK*BN/8;                       // 16-B chunks in a B tile
+    const int total=NTM*NTN, numK=K/BK;
+    const int grp=lane/4, tig=lane%4;                // mma.m16n8k16 accumulator layout
+
+    for(int tile=blockIdx.x; tile<total; tile+=gridDim.x){   // persistent grid-stride
+        // grouped ("L2-swizzled") tile order, same math as stage 9
+        int nig=P11_GM*NTN, gid=tile/nig, fm=gid*P11_GM;
+        int gs=min(NTM-fm,P11_GM);
+        int tm=fm+(tile%gs), tn=(tile%nig)/gs;
+        const int blockRow=tm*BM, blockCol=tn*BN;
+
+        float acc[MF][NF][4];                        // [m][n][reg]: 4x8 grid of m16n8 tiles
+        #pragma unroll
+        for(int m=0;m<MF;m++) for(int n=0;n<NF;n++) for(int i=0;i<4;i++) acc[m][n][i]=0.0f;
+        __syncthreads();                             // safe SMEM reuse across tiles
+
+        auto copy_tile=[&](int s,int koff){          // one K-tile: global -> SMEM stage s
+            #pragma unroll 4
+            for(int c=tid;c<ACH;c+=P11_THREADS){     // 16-B (8-half) chunks of A, swizzled dest
+                int r=c/(BK/8), col=(c%(BK/8))*8;
+                __pipeline_memcpy_async(&As[(size_t)s*BM*BK + swizzle_off<2,3,3>(r*BK+col)],
+                                        &A[(size_t)(blockRow+r)*K + koff+col], 16);
+            }
+            #pragma unroll 4
+            for(int c=tid;c<BCH;c+=P11_THREADS){     // 16-B chunks of B (L1-bypass), swizzled dest
+                int r=c/(BN/8), col=(c%(BN/8))*8;
+                __pipeline_memcpy_async(&Bs[(size_t)s*BK*BN + swizzle_off<3,3,5>(r*BN+col)],
+                                        &B[(size_t)(koff+r)*N + blockCol+col], 16);
+            }
+            __pipeline_commit();
+        };
+        #pragma unroll
+        for(int s=0;s<PS-1;s++) if(s<numK) copy_tile(s, s*BK);   // prime the pipeline
+
+        for(int k=0;k<numK;k++){
+            int keep=numK-1-k; if(keep>PS-2) keep=PS-2;
+            __pipeline_wait_prior(keep);             // tile k's copy has landed
+            __syncthreads();
+            int cs=k%PS;
+            #pragma unroll
+            for(int kk=0;kk<BK;kk+=16){              // 2 MMA passes per staged tile
+                uint32_t a[MF][4], b[NF][2];
+                #pragma unroll
+                for(int m=0;m<MF;m++){               // A fragment: rows r0..r0+15 x k kk..kk+15
+                    int r=warpRow*P11_WM+m*16+(lane%16), ch=kk+(lane/16)*8;
+                    uint32_t sa=(uint32_t)__cvta_generic_to_shared(
+                        &As[(size_t)cs*BM*BK + swizzle_off<2,3,3>(r*BK+ch)]);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(a[m][0]),"=r"(a[m][1]),"=r"(a[m][2]),"=r"(a[m][3]) : "r"(sa));
+                }
+                #pragma unroll
+                for(int p=0;p<NF/2;p++){             // x4.trans = B tiles 2p and 2p+1
+                    int kr=kk+(lane%16), nc=warpCol*P11_WN+p*16+(lane/16)*8;
+                    uint32_t sb=(uint32_t)__cvta_generic_to_shared(
+                        &Bs[(size_t)cs*BK*BN + swizzle_off<3,3,5>(kr*BN+nc)]);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(b[2*p][0]),"=r"(b[2*p][1]),"=r"(b[2*p+1][0]),"=r"(b[2*p+1][1]) : "r"(sb));
+                }
+                #pragma unroll
+                for(int m=0;m<MF;m++)
+                    #pragma unroll
+                    for(int n=0;n<NF;n++)            // 4x8 outer product on the tensor cores
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};"
+                            : "+f"(acc[m][n][0]),"+f"(acc[m][n][1]),"+f"(acc[m][n][2]),"+f"(acc[m][n][3])
+                            : "r"(a[m][0]),"r"(a[m][1]),"r"(a[m][2]),"r"(a[m][3]),
+                              "r"(b[n][0]),"r"(b[n][1]));
+            }
+            __syncthreads();                         // done reading stage cs
+            int f=k+PS-1;
+            if(f<numK) copy_tile(f%PS, f*BK);        // keep the pipeline full
+        }
+        #pragma unroll
+        for(int m=0;m<MF;m++)
+            #pragma unroll
+            for(int n=0;n<NF;n++){
+                int row=blockRow+warpRow*P11_WM+m*16+grp, col=blockCol+warpCol*P11_WN+n*8+tig*2;
+                *reinterpret_cast<float2*>(&C[(size_t)row*N+col])     = make_float2(acc[m][n][0],acc[m][n][1]);
+                *reinterpret_cast<float2*>(&C[(size_t)(row+8)*N+col]) = make_float2(acc[m][n][2],acc[m][n][3]);
+            }
     }
 }
 
@@ -513,6 +800,8 @@ static int g_iters=20;                              // timed iterations per stag
 static int g_warmup=3;                              // untimed warmup iterations
 static std::set<int> g_stages;                      // selected stage ids (empty = all)
 static bool g_profile=false;                        // profiling mode: 1 clean launch, skip reference/checks
+static int g_bps=1;                                 // stage 11: resident blocks per SM (autotuning knob)
+static int g_gm=4;                                  // stage 9: L2 tile-order GROUP_M (0 = row-major; 4 = swept optimum on GB10)
 static bool run_this(int id){ return g_stages.empty()||g_stages.count(id); }   // is this stage selected?
 
 // Time a kernel via CUDA events, averaged over g_iters, and return avg ms.
@@ -557,6 +846,8 @@ int main(int argc,char**argv){
         else if(a=="--iters"&&i+1<argc) g_iters=atoi(argv[++i]);
         else if(a=="--warmup"&&i+1<argc) g_warmup=atoi(argv[++i]);
         else if(a=="--profile") g_profile=true;                       // single clean launch, no reference/checks
+        else if(a=="--blocks-per-sm"&&i+1<argc) g_bps=atoi(argv[++i]); // stage 11 grid = bps * #SMs
+        else if(a=="--group-m"&&i+1<argc) g_gm=atoi(argv[++i]);        // stage 9 L2 group height
         else if(a=="--stages"&&i+1<argc){                             // comma-separated stage ids (or "all")
             std::string s=argv[++i];
             if(s!="all"){ size_t p=0; while(p<s.size()){ size_t c=s.find(',',p);
@@ -703,29 +994,34 @@ int main(int argc,char**argv){
     int NTM=size/DB_BM, NTN=size/DB_BN;              // tile counts along M and N
     if(run_this(8) && size%DB_BM==0 && size%DB_BN==0){
         dim3 blk(512), grd(NTN,NTM);                 // plain 2D block->tile map
-        float ms=time_kernel([&]{ k_wmma_doublebuf<false><<<grd,blk>>>(size,size,size,dAh,dBh,dC,0,NTM,NTN); },g_iters);
+        float ms=time_kernel([&]{ k_wmma_doublebuf<<<grd,blk>>>(size,size,size,dAh,dBh,dC); },g_iters);
         results.push_back({8,"wmma-doublebuf","fp16",size,ms,(float)flops(size,size,size,ms),
                            RE(dC,h_ref,nC)});
     }
-    // Stage 9: swizzled double-buffered WMMA (grouped block order for L2 reuse)
+    // Stage 9: double-buffered tile + L2-grouped block order + SMEM XOR swizzle
+    // (bank-conflict-free ldmatrix/mma PTX). GROUP_M sweepable via --group-m.
     if(run_this(9) && size%DB_BM==0 && size%DB_BN==0){
-        dim3 blk(512), grd(NTM*NTN);                 // 1D grid; kernel swizzles pid -> tile
-        float ms=time_kernel([&]{ k_wmma_doublebuf<true><<<grd,blk>>>(size,size,size,dAh,dBh,dC,8,NTM,NTN); },g_iters);
-        results.push_back({9,"wmma-swizzled","fp16",size,ms,(float)flops(size,size,size,ms),
+        dim3 blk(512), grd(NTM*NTN);                 // 1D grid; kernel maps pid -> tile
+        float ms=time_kernel([&]{ k_mma_swizzled<<<grd,blk>>>(size,size,size,dAh,dBh,dC,g_gm,NTM,NTN); },g_iters);
+        results.push_back({9,"mma-swizzled","fp16",size,ms,(float)flops(size,size,size,ms),
                            RE(dC,h_ref,nC)});
     }
     // Stage 10: software-pipelined WMMA via cp.async (multi-stage shared prefetch)
     if(run_this(10) && size%DB_BM==0 && size%DB_BN==0){
         dim3 blk(512), grd(NTN,NTM);                 // same 2D tile map as stage 8
-        float ms=time_kernel([&]{ k_wmma_pipelined<<<grd,blk>>>(size,size,size,dAh,dBh,dC); },g_iters);
-        results.push_back({10,"wmma-pipelined","fp16",size,ms,(float)flops(size,size,size,ms),
+        float ms=time_kernel([&]{ k_mma_pipelined<<<grd,blk>>>(size,size,size,dAh,dBh,dC); },g_iters);
+        results.push_back({10,"mma-pipelined","fp16",size,ms,(float)flops(size,size,size,ms),
                            RE(dC,h_ref,nC)});
     }
     // Stage 11: persistent kernel (gridDim = #SMs, grid-stride loop over tiles)
-    if(run_this(11) && size%DB_BM==0 && size%DB_BN==0){
-        dim3 blk(512), grd(prop.multiProcessorCount); // one resident block per SM
-        float ms=time_kernel([&]{ k_wmma_persistent<<<grd,blk>>>(size,size,size,dAh,dBh,dC,NTM,NTN); },g_iters);
-        results.push_back({11,"wmma-persistent","fp16",size,ms,(float)flops(size,size,size,ms),
+    if(run_this(11) && size%P11_BM==0 && size%P11_BN==0 && size%P11_BK==0){
+        // 96 KB of SMEM needs the dynamic-SMEM opt-in (static limit is 48 KB)
+        CUDA_CHECK(cudaFuncSetAttribute(k_mma_persistent_tuned,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,(int)P11_SMEM));
+        int NTM11=size/P11_BM, NTN11=size/P11_BN;    // stage-11 tile counts
+        dim3 blk(P11_THREADS), grd(prop.multiProcessorCount*g_bps); // g_bps blocks per SM (default 1)
+        float ms=time_kernel([&]{ k_mma_persistent_tuned<<<grd,blk,P11_SMEM>>>(size,size,size,dAh,dBh,dC,NTM11,NTN11); },g_iters);
+        results.push_back({11,"mma-persistent-tuned","fp16",size,ms,(float)flops(size,size,size,ms),
                            RE(dC,h_ref,nC)});
     }
     // Stage 12: cuBLAS fp16 reference (inputs fp16, fp32 accumulate)

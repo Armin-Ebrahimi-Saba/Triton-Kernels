@@ -284,7 +284,7 @@ def run_autotuned(A, B, C):
 # Instead of one program per output tile, launch exactly NUM_SMS programs (one
 # resident per SM) and have each walk many tiles via a grid-stride loop. This
 # amortizes launch/scheduling overhead and keeps each program's pipeline warm --
-# the CUDA-side analog is stage 12 (k_wmma_persistent).
+# the CUDA-side analog is stage 12 (k_mma_persistent_tuned).
 @triton.jit                                                                      # compile to a GPU kernel
 def matmul_kernel_persistent(A, B, C, M, N, K, stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,
                              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
