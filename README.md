@@ -15,6 +15,48 @@ reproduce each jump yourself.
 Requires a CUDA GPU with `torch` + `triton` (Triton ladder) and `nvcc` + cuBLAS
 (CUDA ladder).
 
+## Test environment
+
+All numbers in this repo were measured on:
+
+| | |
+|---|---|
+| **GPU** | NVIDIA GB10 (Grace Blackwell, 48 SMs, `sm_121`, 99 KB opt-in shared memory/block) |
+| **Driver** | 580.159.03 |
+| **CUDA toolkit** | 13.0 (`nvcc` V13.0.88), linking cuBLAS |
+| **Compiler flags** | `nvcc -O3 -lineinfo -arch=sm_121 gemm_cuda.cu -lcublas` (see `Makefile` / `run_ladders.sh`) |
+| **Python** | 3.12.13 — `torch` 2.12.1+cu130, `triton` 3.7.1 |
+| **OS** | Ubuntu, Linux 6.17 (NVIDIA kernel) |
+
+## Project structure
+
+```
+.
+├── gemm_cuda.cu                  # CUDA ladder: 11 hand-written stages + cuBLAS baseline
+├── gemm_opt_triton.py            # Triton ladder: same techniques as compiler knobs
+├── stage11_autotune.cu           # standalone autotuner for the stage-11 kernel geometry
+├── Makefile                      # builds gemm_cuda / stage11_autotune (ARCH, NVCC overridable)
+├── run_ladders.sh                # one driver: build, benchmark sweeps, charts, ncu captures
+├── requirements.txt              # Python deps (torch, triton, matplotlib, ...)
+├── README.md                     # this file
+├── KERNEL_COMPARISON_REPORT.md   # per-stage deep dive: bottleneck, method, metrics, key code
+├── Summarized_Report_CUDA.md     # condensed report (also as .pdf)
+├── Summarized_Report_CUDA.pdf
+├── gemm_metrics.csv              # single-size metrics snapshot
+├── plotting/                     # chart generators (invoked by run_ladders.sh)
+│   ├── compare_stages.py         #   Triton-vs-CUDA per-technique comparison
+│   ├── plot_gemm.py              #   per-ladder throughput/speedup charts
+│   └── plot_*.py                 #   runtime, speedup, throughput variants
+├── charts/                       # generated PNGs (throughput, speedup, %cuBLAS, ...)
+├── results/                      # benchmark outputs
+│   ├── cuda_<size>.csv           #   per-size CUDA ladder results (512 ... 16384)
+│   ├── cuda_sweep.csv, sweep.json#   multi-size sweep data behind the charts
+│   ├── cuda_metrics.csv          #   ncu-derived per-stage metrics
+│   └── ncu/                      #   Nsight Compute .ncu-rep per stage (not in delivery zip)
+├── tutorials_python/             # Triton official tutorials (scripts)
+└── tutorials_jupyter/            # same tutorials as notebooks
+```
+
 ---
 
 ## One driver for both ladders: `run_ladders.sh`
