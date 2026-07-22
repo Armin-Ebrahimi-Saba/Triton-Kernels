@@ -1,0 +1,13 @@
+\documentclass[border=8pt,varwidth=14.5cm]{standalone}
+\input{cudastyle}
+\begin{document}
+\begin{lstlisting}[style=cuda]
+// stage 1: threadIdx.x -> row m  => warp reads 32 different rows (strided)
+int m = blockIdx.x*blockDim.x + threadIdx.x;
+int n = blockIdx.y*blockDim.y + threadIdx.y;
+// stage 2: threadIdx.x -> column n  => warp touches contiguous addresses
+int n = blockIdx.x*blockDim.x + threadIdx.x;
+int m = blockIdx.y*blockDim.y + threadIdx.y;
+for(int k=0;k<K;k++) acc += A[m*K+k]*B[k*N+n];   // same math
+\end{lstlisting}
+\end{document}

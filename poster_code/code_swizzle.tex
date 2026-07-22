@@ -1,0 +1,11 @@
+\documentclass[border=8pt,varwidth=14.5cm]{standalone}
+\input{cudastyle}
+\begin{document}
+\begin{lstlisting}[style=cuda]
+// Swizzle<B,M,S>: XOR row bits into 16-byte-chunk bits
+template<int B,int M,int S>
+__device__ __forceinline__ int swizzle_off(int offset){
+    return offset ^ (((offset >> (M+S)) & ((1<<B)-1)) << M);
+}
+\end{lstlisting}
+\end{document}

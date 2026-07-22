@@ -1,0 +1,19 @@
+\documentclass[border=8pt,varwidth=14.5cm]{standalone}
+\input{cudastyle}
+\begin{document}
+\begin{lstlisting}[style=cuda]
+for(int k=0;k<numK;k++){
+    int keep = numK-1-k; if(keep > PS-2) keep = PS-2;
+    __pipeline_wait_prior(keep);      // tile k's copy has landed
+    __syncthreads();
+    /* ... ldmatrix + mma on buffer k%PS ... */
+    __syncthreads();
+    int f = k+(PS-1);                 // prefetch tile f now
+    if(f<numK){
+        __pipeline_memcpy_async(&As[f%PS][sAst], &A[/*k-off*/], 16);
+        __pipeline_memcpy_async(&Bs[f%PS][sBst], &B[/*k-off*/], 8);
+        __pipeline_commit();
+    }
+}
+\end{lstlisting}
+\end{document}

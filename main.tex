@@ -1,0 +1,262 @@
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+% Jacobs Landscape Poster template (confposter theme), adapted for:
+% GEMM Optimization Ladder -- from naive CUDA to 99% of cuBLAS
+% Build: latexmk -pdf main.tex   (style files live in sty/; .latexmkrc adds them
+%        to TEXINPUTS. For plain pdflatex: TEXINPUTS=./sty: pdflatex main.tex)
+% Code snippets are pre-compiled PDFs in poster_code/ (verbatim cannot live
+% inside beamer blocks without [fragile]); charts come from charts/.
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+
+\documentclass[final]{beamer}
+
+\usepackage[orientation=landscape,size=a1,scale=0.78]{beamerposter}
+\usepackage[utf8]{inputenc}
+
+\usetheme{confposter}
+
+\setbeamercolor{block title}{fg=ngreen,bg=white}
+\setbeamercolor{block body}{fg=black,bg=white}
+\setbeamercolor{block alerted title}{fg=white,bg=dblue!70}
+\setbeamercolor{block alerted body}{fg=black,bg=dblue!10}
+
+%-----------------------------------------------------------
+% A1 landscape: 841 x 594 mm = 33.11 x 23.39 in, 4-column layout
+\newlength{\sepwid}
+\newlength{\onecolwid}
+\newlength{\twocolwid}
+\newlength{\threecolwid}
+\setlength{\sepwid}{0.024\paperwidth}
+\setlength{\onecolwid}{0.22\paperwidth}
+\setlength{\twocolwid}{0.464\paperwidth}
+\setlength{\threecolwid}{0.708\paperwidth}
+\setlength{\topmargin}{-0.5in}
+%-----------------------------------------------------------
+\renewcommand{\figurename}{Fig.}
+
+\definecolor{dorado}{RGB}{255,204,102}
+
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xurl}
+
+%----------------------------------------------------------------------------------------
+%	TITLE SECTION
+%----------------------------------------------------------------------------------------
+
+\title{GEMM Optimization: From 0 to Near-cuBLAS}
+
+\author{Armin Ebrahimi S.}
+
+% \institute{NVIDIA GB10 (Grace Blackwell, 48 SMs, sm\_121) --- CUDA 13.0, fp16 tensor cores}
+\institute{GPU Computing, TU Berlin}
+
+%----------------------------------------------------------------------------------------
+
+\begin{document}
+
+\addtobeamertemplate{block end}{}{\vspace*{2ex}}
+\addtobeamertemplate{block alerted end}{}{\vspace*{2ex}}
+
+\setlength{\belowcaptionskip}{2ex}
+\setlength\belowdisplayshortskip{2ex}
+
+\begin{frame}[t]
+
+\begin{columns}[t]
+
+\begin{column}{\sepwid}\end{column} % spacer
+
+%========================== COLUMN 1 ==========================
+\begin{column}{\onecolwid}
+
+\begin{alertblock}{The experiment}
+One matrix multiplication, rewritten eleven times.
+Each stage targets exactly \textbf{one} bottleneck found with Nsight Compute. 
+The end point is \textbf{99.2\% of cuBLAS}, a \textbf{360$\times$} speedup over
+the naive kernel.
+\end{alertblock}
+
+% \begin{block}{The ladder (4096$^3$, fp16 in / fp32 out)}
+% \centering\small
+% \setlength{\tabcolsep}{4pt}
+% \begin{tabular}{@{}rlrr@{}}
+% \toprule
+% \# & stage & TFLOP/s & \%cuBLAS \\
+% \midrule
+%  1 & naive-uncoalesced    & 0.22$^{*}$  & 0.3\% \\
+%  2 & coalesced            & 1.68$^{*}$  & 2.1\% \\
+%  3 & smem-tiling          & 1.78  & 2.3\% \\
+%  4 & 2d-blocktiling       & 6.43  & 8.2\% \\
+%  5 & vectorized           & 13.06 & 16.6\% \\
+%  6 & warptiling           & 14.59 & 18.6\% \\
+%  7 & wmma-shared          & 15.47 & 19.7\% \\
+%  8 & wmma-doublebuf       & 39.01 & 49.7\% \\
+%  9 & mma-swizzled         & 45.72 & 58.3\% \\
+% 10 & mma-pipelined        & 52.76 & 67.2\% \\
+% 11 & mma-persistent-tuned & \textbf{77.87} & \textbf{99.2\%} \\
+% 12 & cuBLAS (baseline)    & 78.47 & 100\% \\
+% \bottomrule
+% \end{tabular}
+
+% \vspace{1ex}
+% {\small $^{*}$ measured at 1024$^3$ (too slow at 4096).}
+% \end{block}
+
+\begin{block}{1$\to$2 \quad Uncoalesced access (7.8$\times$)}
+\textbf{Problem:} adjacent threads have uncoalesced global accesses
+therefore the memory transactions can not be merged and $\sim$85\% of the traffic was wasted.
+
+\textbf{Fix:} threads in a warp should access adjacent memory locations.
+
+\begin{figure}
+\includegraphics[width=1.0\linewidth]{presentation/coalescing-2.png}
+\caption{Memory coalescing}
+\end{figure}
+\vspace{-3ex}
+\end{block}
+\begin{block}{2$\to$3 \quad Shared memory (1.05$\times$)}
+\textbf{Problem:} every thread re-fetched the same rows/columns from DRAM;
+On average, each warp spends 18.8 cycles being stalled waiting for its data.
+
+\textbf{Fix:} each block stages a tile of $A$ and $B$ in shared memory and
+reuses it $BS$ times.
+% \begin{center}
+% \includegraphics[width=0.95\linewidth]{poster_code/code_smem.pdf}
+% \end{center}
+\end{block}
+% \begin{center}
+% \includegraphics[width=0.95\linewidth]{poster_code/code_coalesce.pdf}
+% \end{center}
+% \end{block}
+
+\begin{block}{3$\to$6 \quad Tiling (8$\times$)}
+\textbf{Problem:} one output per thread means every FMA needs two 
+shared loads. Stalls caused by reading into the shared memory and 
+writing it back to the global memory represents about $\sim$69\% of 
+the total cycles between issuing two instructions.
+\end{block}
+
+\end{column}
+
+\begin{column}{\sepwid}\end{column} % spacer
+
+%========================== COLUMN 2 ==========================
+\begin{column}{\onecolwid}
+
+\usebeamerfont{block body}%
+\begin{beamercolorbox}[colsep*=0ex,vmode]{block body}
+\justifying
+% \textbf{Fix (stages 4--6):} each thread computes a $T_M{\times}T_N$ register
+% micro-tile (4), loads become 128-bit \texttt{float4} vectors (5), and warps
+% get their own tile level (6).
+\textbf{Fix:} threads (4) and warps (6) get their own tile level and loads become 128-bit float4 vectors (5)
+% Arithmetic intensity rises until \emph{fp32 FMA throughput itself} saturates at $\sim$15 TFLOP/s.
+
+\vspace{-2ex}
+\begin{figure}
+\includegraphics[width=1.00\linewidth]{presentation/kernel_10_warp_tiling.png}
+\caption{Tiling at multiple levels}
+\end{figure}
+\end{beamercolorbox}
+
+\end{column}
+
+\begin{column}{\sepwid}\end{column} % spacer
+
+%========================== COLUMN 3 ==========================
+\begin{column}{\onecolwid}
+
+\begin{block}{6$\to$8 \quad Double Buffering (2.5$\times$)}
+\textbf{Problem:} stage 7 switches to FP16 WMMA but achieves only a modest speedup because the tensor cores frequently wait for shared-memory tiles to become available (Long Scoreboard stalls).
+
+\textbf{Fix:} double buffer so tile $k{+}1$ is prefetched into one shared-memory buffer while the tensor cores compute on tile $k$ from the other, overlapping memory transfers with computation. 15.5 $\rightarrow$ 39 TFLOP/s.
+\end{block}
+
+\begin{block}{8$\to$9 \quad Swizzling (1.17$\times$)}
+\textbf{Problem:} the naive shared-memory layout for \texttt{ldmatrix} creates
+16-way bank conflicts on $\sim$75\% of shared-load wavefronts, causing serialized
+shared-memory accesses.
+
+\textbf{Fix:} Replace the WMMA load path with explicit 
+\texttt{ldmatrix}/\texttt{mma.sync} PTX so that per-lane shared-memory addresses can be XOR-swizzled (CUTLASS-style). The swizzle removes bank conflicts and restores parallel shared-memory access.
+
+\begin{figure}
+\includegraphics[width=1.05\linewidth]{presentation/swizzling.png}
+\caption{Swizzle<5, 0, 6>}
+\end{figure}
+\end{block}
+
+\begin{block}{9$\to$10 \quad Software Pipelining (1.15$\times$)}
+\textbf{Problem:} Stage 9 hides latency with register prefetching, but each warp
+still participates in global-to-register-to-shared transfers and can stall on
+outstanding memory operations (Long Scoreboard).
+
+\textbf{Fix:} Use \texttt{cp.async} to asynchronously stream tiles directly
+from global to shared memory. A 4-stage pipeline keeps multiple K-tiles in
+flight, overlapping future memory transfers with tensor-core computation.
+% \begin{center}
+% \includegraphics[width=0.95\linewidth]{poster_code/code_pipe.pdf}
+% \end{center}
+\end{block}
+
+\end{column}
+
+\begin{column}{\sepwid}\end{column} % spacer
+
+%========================== COLUMN 4 ==========================
+\begin{column}{\onecolwid}
+
+\begin{block}{10$\to$11 \quad Persistent and Tuned (1.5$\times$)}
+\textbf{Problem:} blocks restarting cold between tiles, poor L2 reuse across tiles, and configuration is suboptimal (occupancy vs.\ reuse trade-off).
+
+\textbf{Fix:} autotune the configuration ($128{\times}256{\times}32$ block tile,
+$2{\times}4$ warps of $64{\times}64$, 4 pipeline stages, 96\,KB SMEM) and make the grid
+\emph{persistent}: one block per SM iterates over tiles in an L2-friendly order.
+% \begin{center}
+% \includegraphics[width=0.95\linewidth]{poster_code/code_persist.pdf}
+% \end{center}
+\end{block}
+
+\begin{block}{Cumulative speedup}
+\begin{figure}
+\includegraphics[width=1.05\linewidth]{charts/cuda_speedup_by_stage.png}
+\caption{Speedup over the naive kernel}
+\end{figure}
+\end{block}
+
+\setbeamercolor{block alerted title}{fg=black,bg=dorado}
+\setbeamercolor{block alerted body}{fg=black,bg=white}
+
+\begin{alertblock}{Takeaways}
+% \begin{block}{Takeaways}
+\begin{itemize}
+\item \textbf{One bottleneck} at a time
+\item \textbf{Occupancy} is \underline{not} the goal
+\item \textbf{Memory access pattern} and \textbf{arithmetic intensity} are the key to high performance 
+\item It is possible to write \textbf{fast kernels} \textbf{easier} using Triton 
+% \item The endgame is geometry: autotuning + persistence close the last third.
+% \item At 99\% the kernel is tensor-pipe-bound --- further profiler findings recover efficiency, not wall time.
+\end{itemize}
+% \end{block}
+\end{alertblock}
+
+\begin{block}{References}
+{\footnotesize
+\begin{itemize}
+\item S.~Boehm, \emph{How to Optimize a CUDA Matmul Kernel for cuBLAS-like
+      Performance: a Worklog}. \url{https://siboehm.com/articles/22/CUDA-MMM}
+\item K.~Sharma, \emph{Learn CUTLASS the Hard Way}.
+      \url{https://www.kapilsharma.dev/posts/learn-cutlass-the-hard-way/}
+\end{itemize}
+}
+\end{block}
+
+\end{column}
+
+\begin{column}{\sepwid}\end{column}     
+
+\end{columns}
+
+\end{frame}
+
+\end{document}

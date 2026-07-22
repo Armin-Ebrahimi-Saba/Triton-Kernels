@@ -1,0 +1,16 @@
+\documentclass[border=8pt,varwidth=14.5cm]{standalone}
+\input{cudastyle}
+\begin{document}
+\begin{lstlisting}[style=cuda]
+#define P11_BM 128  // block M    #define P11_WM 64  // warp M
+#define P11_BN 256  // block N    #define P11_WN 64  // warp N
+#define P11_BK 32   // K depth    #define P11_PS 4   // pipe stages
+
+for(int tile=blockIdx.x; tile<total; tile+=gridDim.x){  // persistent
+    int nig=P11_GM*NTN, gid=tile/nig, fm=gid*P11_GM;    // L2-grouped
+    int gs=min(NTM-fm,P11_GM);                          // tile order
+    int tm=fm+(tile%gs), tn=(tile%nig)/gs;
+    /* ... 4-stage cp.async pipeline + ldmatrix/mma inner loop ... */
+}
+\end{lstlisting}
+\end{document}

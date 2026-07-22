@@ -1,0 +1,15 @@
+% shared listings style for the poster code snippets
+\usepackage{listings}
+\usepackage{xcolor}
+\lstdefinestyle{cuda}{
+  language=C++,
+  basicstyle=\ttfamily\normalsize,
+  keywordstyle=\bfseries\color{blue!60!black},
+  commentstyle=\itshape\color{green!40!black},
+  stringstyle=\color{red!60!black},
+  morekeywords={__global__,__shared__,__device__,__forceinline__,__restrict__,
+                half,uint32_t,int4,int2,constexpr,threadIdx,blockIdx,blockDim,
+                gridDim,__syncthreads,asm,volatile},
+  columns=fullflexible, keepspaces=true,
+  showstringspaces=false, tabsize=4
+}

@@ -1,0 +1,15 @@
+\documentclass[border=8pt,varwidth=14.5cm]{standalone}
+\input{cudastyle}
+\begin{document}
+\begin{lstlisting}[style=cuda]
+__shared__ float As[BS*BS], Bs[BS*BS];
+for(int bk=0;bk<K;bk+=BS){                 // slide tile along K
+    As[tRow*BS+tCol]=A[tRow*K+tCol];       // cooperative, coalesced
+    Bs[tRow*BS+tCol]=B[tRow*N+tCol];
+    __syncthreads();
+    A+=BS; B+=BS*N;
+    for(int k=0;k<BS;k++) acc+=As[tRow*BS+k]*Bs[k*BS+tCol];
+    __syncthreads();
+}
+\end{lstlisting}
+\end{document}

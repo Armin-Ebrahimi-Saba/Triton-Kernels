@@ -16,8 +16,8 @@ matplotlib.use("Agg")                    # headless backend (no display needed)
 import matplotlib.pyplot as plt          # noqa: E402
 
 # CVD-safe palette (from the dataviz reference): blue = fp32 kernels,
-# aqua/green = fp16 kernels, orange = the cuBLAS reference bar.
-BLUE, GREEN, ORANGE = "#2a78d6", "#1baf7a", "#eb6834"
+# aqua/green = fp16 kernels, orange = the cuBLAS reference bar, purple = Triton.
+BLUE, GREEN, ORANGE, PURPLE = "#2a78d6", "#1baf7a", "#eb6834", "#7b3fbf"
 INK, MUTED, GRID = "#0b0b0b", "#898781", "#e1e0d9"
 
 
@@ -42,12 +42,28 @@ def main():
     ap.add_argument("--in", dest="inp", default="gemm_metrics.csv")   # input CSV
     ap.add_argument("--out", default="charts/speedup_by_stage.png")   # output PNG
     ap.add_argument("--title", default="GEMM optimization ladder: cumulative speedup over naive  (NVIDIA GB10, 4096³)")
+    ap.add_argument("--triton", default=None,          # optional Triton metrics CSV
+                    help="append the Triton 'autotuned' kernel as one extra bar")
     args = ap.parse_args()
 
     names, dtypes, tflops = load(args.inp)             # load the run
     base = tflops[0]                                    # stage-1 baseline throughput
     speedup = [t / base for t in tflops]               # cumulative xNaive per stage
     colors = [color_for(n, d) for n, d in zip(names, dtypes)]   # per-bar color
+
+    # Optionally splice in the Triton autotuned kernel for a cross-framework
+    # comparison. It is expressed in the SAME units as every other bar --
+    # throughput speedup over this run's naive baseline (tflops ratio) -- so it
+    # sits on the same axis. (Triton's autotuned run is measured at a larger
+    # problem size, hence its edge; see caption.)
+    show_triton = args.triton is not None
+    if show_triton:
+        tnames, tdtypes, ttflops = load(args.triton)
+        i = tnames.index("autotuned")                  # the Triton autotuned stage
+        names.append("triton-autotuned")               # extra category label
+        dtypes.append(tdtypes[i])
+        speedup.append(ttflops[i] / base)              # same naive baseline
+        colors.append(PURPLE)
 
     fig, ax = plt.subplots(figsize=(11, 6))            # wide single panel
     x = range(len(names))                              # categorical x positions
@@ -81,6 +97,9 @@ def main():
             color=GREEN, fontsize=9, va="top")
     ax.text(0.01, 0.87, "■ cuBLAS", transform=ax.transAxes,
             color=ORANGE, fontsize=9, va="top")
+    if show_triton:
+        ax.text(0.01, 0.82, "■ Triton (autotuned)", transform=ax.transAxes,
+                color=PURPLE, fontsize=9, va="top")
 
     fig.tight_layout()                                 # pack layout
     fig.savefig(args.out, dpi=150, bbox_inches="tight")   # write PNG
