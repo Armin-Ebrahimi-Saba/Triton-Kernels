@@ -12,6 +12,13 @@ reproduce each jump yourself.
 - **[CUDA ladder](#cuda-ladder)** — `gemm_cuda.cu`
 - **[One driver for both](#one-driver-for-both-ladders-run_ladderssh)** — `run_ladders.sh`
 
+## Poster
+
+A one-page summary of the CUDA ladder (built from `main.tex`, sources in
+`presentation/`):
+
+![GEMM optimization poster](presentation/poster.png)
+
 Requires a CUDA GPU with `torch` + `triton` (Triton ladder) and `nvcc` + cuBLAS
 (CUDA ladder).
 
